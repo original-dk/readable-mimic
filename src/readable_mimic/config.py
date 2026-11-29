@@ -98,8 +98,15 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
             raise ValueError("Contact policies require terrain_source=geometry or lidar")
         noise = values["height_scan_noise"]
         import math
-        if set(noise) != {"uniform", "episode_bias"} or any(not math.isfinite(v) or v < 0 for v in noise.values()):
+        required = {"uniform", "episode_bias"}
+        if not required <= set(noise) or set(noise) - required - {"unknown_fraction", "unknown_probability"} or any(not math.isfinite(noise[k]) or noise[k] < 0 for k in required):
             raise ValueError("height_scan_noise requires nonnegative finite uniform and episode_bias")
+        bounds = noise.get("unknown_fraction", (0., 0.))
+        if len(bounds) != 2 or not all(math.isfinite(x) for x in bounds) or not 0 <= bounds[0] <= bounds[1] < 1:
+            raise ValueError("height_scan_noise.unknown_fraction must be [min,max] within [0,1)")
+        probability = noise.get("unknown_probability", 1.)
+        if not math.isfinite(probability) or not 0 <= probability <= 1:
+            raise ValueError("height_scan_noise.unknown_probability must be within [0,1]")
     if not .5 <= values["contact_goal_lookahead_s"] <= 1.5:
         raise ValueError("contact_goal_lookahead_s must be in [0.5, 1.5]")
     config = SimpleNamespace(**values)

@@ -61,12 +61,35 @@ def attach_contact_inputs(motion, robot, config):
     motion.ref_foot_contact = motion.contact_flags[:, :2].bool()
 
 
-def terrain_scan(state, motion, shape=(17, 11), terrain_map=None, terrain_pose=None):
+def terrain_scan(state, motion, shape=(17, 11), terrain_map=None, terrain_pose=None, return_known=False):
     if motion.terrain_source == "geometry":
-        return height_scan(state, motion.terrain_boxes, shape)
-    if motion.terrain_source == "lidar":
-        return query_snapshot(state, terrain_map, terrain_pose, shape)[0]
-    raise ValueError("Unknown terrain source")
+        scan = height_scan(state, motion.terrain_boxes, shape)
+        if not return_known:
+            return scan
+        known = torch.ones_like(scan, dtype=torch.bool)
+    elif motion.terrain_source == "lidar":
+        scan, known = query_snapshot(state, terrain_map, terrain_pose, shape)
+    else:
+        raise ValueError("Unknown terrain source")
+    return (scan, known) if return_known else scan
+
+
+def missing_scan_patch(scan, fraction, probability=1.):
+    """Cheap spatially contiguous missing-data augmentation, not a LiDAR simulator."""
+    lower, upper = fraction
+    if upper == 0 or probability == 0:
+        return torch.zeros_like(scan, dtype=torch.bool)
+    area = torch.empty_like(scan[..., :1]).uniform_(lower, upper) * 63
+    aspect = torch.empty_like(area).uniform_(.5, 2.)
+    width = (area * aspect).sqrt().clamp(max=9.)
+    height = (area / width.clamp_min(1e-6)).clamp(max=7.)
+    width = (area / height.clamp_min(1e-6)).clamp(max=9.)
+    cx = (torch.rand_like(area) - .5) * (9 - width)
+    cy = (torch.rand_like(area) - .5) * (7 - height)
+    x = (torch.arange(9, device=scan.device, dtype=scan.dtype) - 4).repeat_interleave(7)
+    y = (torch.arange(7, device=scan.device, dtype=scan.dtype) - 3).repeat(9)
+    enabled = torch.rand_like(area) < probability
+    return enabled & ((x - cx).abs() < width / 2) & ((y - cy).abs() < height / 2)
 
 
 def contact_command(state, frames, motion, terrain_map=None, terrain_pose=None, noisy=False, height_bias=None):
@@ -80,13 +103,17 @@ def contact_command(state, frames, motion, terrain_map=None, terrain_pose=None, 
     direction = delta / delta.norm(dim=-1, keepdim=True).clamp_min(.3)
     relative = world_to_yaw @ yaw_mat(motion.base_rotation(goal_frames))
     heading = torch.atan2(relative[..., 1, 0], relative[..., 0, 0]).unsqueeze(-1)
-    scan = terrain_scan(state, motion, (9, 7), terrain_map, terrain_pose)
+    scan, known = terrain_scan(state, motion, (9, 7), terrain_map, terrain_pose, return_known=True)
     if noisy:
         # Actor observation randomization only; critic/WM retain clean terrain inputs.
         amount = motion.height_scan_noise["uniform"]
         scan = scan + (2 * torch.rand_like(scan) - 1) * amount
         if height_bias is not None:
             scan = scan + height_bias
+        missing = missing_scan_patch(scan, motion.height_scan_noise.get("unknown_fraction", (0., 0.)),
+                                     motion.height_scan_noise.get("unknown_probability", 1.))
+        # Real and simulated missing cells use exactly the same finite sentinel.
+        scan = torch.where(known & ~missing, scan, -4.)
     return torch.cat((scan, targets.flatten(-2), direction, heading), -1)
 
 

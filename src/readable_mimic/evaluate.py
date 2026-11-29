@@ -35,6 +35,8 @@ def parse_args(argv=None):
     parser.add_argument("--dr", help="Fixed DR JSON, shared with deployment playback.")
     parser.add_argument("--terrain-source", choices=("geometry", "lidar"),
                         help="Contact policy terrain input; defaults to checkpoint training source. Evaluation scan noise is disabled.")
+    parser.add_argument("--scan-diagnostics", action="store_true",
+                        help="Report initial scan coverage, normalized inputs and diagnostic-only counterfactual actions.")
     parser.add_argument("--motion-dir", help="Override the reference motion directory in the config.")
     parser.add_argument("--motions", default="all", help="Exact clip names separated by | (quote the list).")
     parser.add_argument("--duration", type=float, default=30.0, help="Playback seconds per selected clip.")
@@ -158,6 +160,48 @@ class GhostOverlay:
 
 
 @torch.no_grad()
+def diagnose_scan(env, actor, history, command, action):
+    """Attribute initial action differences without changing the action sent to physics.
+
+    Geometry and unknown-cell replacement below are diagnostic-only counterfactuals,
+    never an input fallback for the actual LiDAR controller.
+    """
+    if not getattr(env.motion, "contact_conditioned", False):
+        raise ValueError("Scan diagnostics require a contact-conditioned policy")
+    from .terrain import height_scan
+    from .lidar import query_snapshot
+    state = env.state()
+    geometry = height_scan(state, env.motion.terrain_boxes, (9, 7))
+    if env.motion.terrain_source == "lidar":
+        _, known = query_snapshot(state, env.terrain_map, env.terrain_pose, (9, 7))
+    else:
+        known = torch.ones_like(geometry, dtype=torch.bool)
+    scan = command[..., :63]
+    normalized = actor.command_normalizer(command)[..., :63]
+    geometry_command = command.clone()
+    geometry_command[..., :63] = geometry
+    geometry_action = actor(history, geometry_command)
+    filled_command = command.clone()
+    filled_command[..., :63] = torch.where(known, scan, geometry)
+    filled_action = actor(history, filled_command)
+    errors = (scan - geometry).abs()
+    return dict(
+        terrain_source=env.motion.terrain_source,
+        ref_frame=int(env.motion_frame_index[0]),
+        known_fraction=float(known.float().mean()),
+        unknown_cells=int((~known).sum()),
+        scan_min=float(scan.min()), scan_max=float(scan.max()),
+        normalized_scan_abs_max=float(normalized.abs().max()),
+        normalized_scan_abs_p95=float(torch.quantile(normalized.abs().float(), .95)),
+        known_height_mae_m=float(errors[known].mean()) if bool(known.any()) else None,
+        action_abs_max=float(action.abs().max()),
+        action_delta_vs_geometry_l2=float((action - geometry_action).norm()),
+        diagnostic_only_oracle_fill_delta_vs_geometry_l2=float((filled_action - geometry_action).norm()),
+        counterfactual_actions_applied=False,
+    )
+
+
+@torch.no_grad()
 def render_motion(
     env,
     actor,
@@ -173,6 +217,7 @@ def render_motion(
     output_path,
     native_renderer=None,
     start_frame=None,
+    scan_diagnostics=False,
 ):
     command_frame_offsets = torch.arange(1, command_frames + 1, device=env.device)
     env_indices = torch.tensor([0], device=env.device)
@@ -197,6 +242,7 @@ def render_motion(
     reward_sum = torch.zeros((), device=env.device)
     completed_returns = []
     failures = []
+    initial_scan = None
     clip_start = int(motion.clip_start[clip_index])
     with writer_context as writer:
         for step_index in range(steps):
@@ -205,7 +251,11 @@ def render_motion(
                 env.state() if getattr(motion, "contact_conditioned", False) else None,
                 getattr(env, "terrain_map", None), getattr(env, "terrain_pose", None),
             )
-            transition = env.step(actor(history, command))
+            action = actor(history, command)
+            if scan_diagnostics and step_index == 0:
+                initial_scan = diagnose_scan(env, actor, history, command, action)
+                print("Initial scan diagnostics " + json.dumps(initial_scan), flush=True)
+            transition = env.step(action)
             reward_sum += transition["reward"].sum()
             robot_state = env.state()
             if bool(transition["termination"][0]):
@@ -253,6 +303,7 @@ def render_motion(
     summary = dict(
         motion=motion.names[clip_index],
         terrain_source=getattr(motion, "terrain_source", "none"),
+        initial_scan=initial_scan,
         video_frames=steps,
         sim_r=float(reward_sum) / (steps * MAX_STEP_REWARD),
         episode_return=sum(completed_returns) / len(completed_returns) if completed_returns else None,
@@ -294,6 +345,8 @@ def main(argv=None):
     actor_config = checkpoint["config"]
     if arguments.terrain_source is not None and actor_config.get("policy_command", "motion") != "contact":
         raise ValueError("--terrain-source requires a contact-conditioned checkpoint")
+    if arguments.scan_diagnostics and actor_config.get("policy_command", "motion") != "contact":
+        raise ValueError("--scan-diagnostics requires a contact-conditioned checkpoint")
     if actor_config["robot"] != config.robot:
         raise ValueError("Checkpoint robot does not match config.robot.")
     torch.manual_seed(arguments.seed)
@@ -373,6 +426,7 @@ def main(argv=None):
                 output_path,
                 native_renderer=native_renderer,
                 start_frame=arguments.start_frame,
+                scan_diagnostics=arguments.scan_diagnostics,
             )
             print(f"Saved {output_path.resolve()}", flush=True)
 

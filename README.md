@@ -636,6 +636,13 @@ config.stairs.json 默认 `terrain_source="geometry"`，直接从当前固定楼
 仅 actor 扫描使用 `height_scan_noise.uniform=0.1`（每格每步均匀 ±0.1 m）和
 `height_scan_noise.episode_bias=0.05`（每次 reset 采样一个 ±0.05 m 的整幅高度偏移，episode 内固定）。
 参考论文表 S2 的 tracker 扫描扰动和 Z 漂移范围；这里仅实现扫描高度随机化，并未实现完整里程计延迟/漂移模型。
+`height_scan_noise.unknown_fraction=[0.0,0.45]` 在训练时随机遮掉连续矩形区域，目标面积比例在该范围采样；
+`unknown_probability=0.5` 让约一半的训练命令保留完整扫描，另一半施加缺失增强。
+离散网格的实际缺失比例可能略有不同。缺失值与 LiDAR 一样编码为 -4 m，且不叠加高度噪声或偏移。
+这是针对当前模拟 LiDAR 缺失输入的廉价增强，不是论文明确给出的训练设置，也不是精确雷达可见性模型。
+WM/critic 仍读取干净几何，评估不施加这种人工遮挡；[0,0] 可关闭。
+仅有小幅高度噪声的几何 checkpoint 不保证能直接迁移到存在大量未知单元的 LiDAR 输入，需重新训练或续训验证。
+
 高度偏移与 transition 一起存入 replay，imagined rollout 延用采样起点所属 episode 的偏移，每步重新采样逐格噪声。
 普通 proprioception 噪声仍按原配置。两个幅度均设为 0 可关闭扫描随机化。
 
@@ -695,3 +702,9 @@ CPU 4 线程、128 环境、20000 射线对照：扫描约 1724 → 973 ms，掩
 ```bash
 python tools/benchmark_lidar.py --config config.stairs.json --device cuda --num-envs 4096 --batch-size 128
 ```
+
+LiDAR 评估很早失败时，可加入 `--scan-diagnostics`。它在第一帧输出并保存已知覆盖率、
+扫描归一化幅度、动作最大值及动作与几何输入对照的差异。
+`diagnostic_only_oracle_fill_delta_vs_geometry_l2` 仅用于离线归因：将未知格替换为几何值后比较动作，
+该对照动作从不送入物理控制，不是 LiDAR 模式的输入补齐或回退。
+如果原动作差异大、该对照差异接近零，说明缺失格编码比已知区域测量误差更值得优先排查。

@@ -197,6 +197,11 @@
   "compile_actor_step": true,
   "height_scan_noise": {
     "uniform": 0.1,
-    "episode_bias": 0.05
+    "episode_bias": 0.05,
+    "unknown_fraction": [
+      0.0,
+      0.45
+    ],
+    "unknown_probability": 0.5
   }
 }
