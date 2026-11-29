@@ -606,16 +606,64 @@ world model 与 critic。验证时应固定物理延迟分布、数据集和训�
 检查多步预测误差、梯度稳定性、跟踪质量和达到目标成功率所需的训练时间。
 
 
-### 固定楼梯单动作 tracking
+### 固定楼梯单动作 ACP Stage-1 输入
 
 ```bash
+python tools/label_contacts.py --config config.stairs.json
 python -m readable_mimic.train --config config.stairs.json
-python -m readable_mimic.evaluate --config config.stairs.json --checkpoint runs/stairs_tracking/last.pt --output-dir videos/stairs_tracking
+python -m readable_mimic.evaluate --config config.stairs.json --checkpoint runs/stairs_lidar/last.pt --start-frame 0 --ghost-base reference --output-dir videos/stairs_contact
 ```
 
 该配置使用 assets/acp_stairs/reference.npz 和 scene.xml 中的三个台阶。
-actor 保持原参考运动 command 与 proprioception，world model / critic 增加场景位置和航向特征。
-仅训练侧的世界模型和 critic 输入变化，需要从头训练。
+`policy_command="contact"` 启用接触条件输入；普通 config.json 继续使用原 motion command。
+actor 使用 5 帧本体历史（5×93）、9×7 局部高度扫描（63）、九个接触目标（27）和 goal（3），合计 558 维。
+无效或超出局部范围的接触目标置零，不再输入未来参考关节姿态，也不使用 ref action skip。
+critic 使用当前无噪声本体状态、基座线速度、17×11 扫描、参考运动学、九个参考身体位置与接触标志，
+另保留 xi 和延迟目标误差；当前配置为 453 维。
+WM 使用原动力学状态、当前 action、xi、延迟目标误差和 17×11 扫描，当前配置为 357 维。
+地形扫描替代旧世界 xy/朝向四维特征，网格间距 0.1 m，随当前基座 yaw 旋转，高度相对基座。
+扫描只查询头部 LiDAR 点云构建的地图，不再从场景几何直接读取网格高度。
+真实采样查询当前点云地图；imagined rollout 在预测位姿上查询 replay 保存的起点地图快照并转换接触目标。
+想象阶段不生成未来测量、不访问实时地图或未来帧数据，超出已观测范围的查询保留为未知。
+所有模型需要从头训练，旧楼梯 checkpoint 不兼容。
+
+这次实现的是 ACP Stage-1 的输入接口，继续使用本项目 tracking 奖励和梯度训练，
+保留 29 关节、既有 actor 网络及随机起点策略；未实现论文 PPO、逆向课程或 Stage-2 planner。
+`contact_goal_lookahead_s` 默认 1.0 秒，可配置在 [0.5,1.5] 秒；本次使用固定前瞻，未逐次随机采样。
+当前使用头部虚拟 LiDAR：head_link 局部偏移 [0,0,0.56] m（该模型 head_link 原点低于头顶），
+360° 方位、传感器坐标系 [-7°,52°] 垂直视场、每次 20000 条射线、10 Hz、量程 0.1–6 m。
+视场与典型点率依据 [Livox MID-360 官方规格](https://www.livoxtech.com/mid-360/specs)。
+安装旋转 `rotation_rpy_deg=[180,30,0]` 是本项目为向下观察地形选择的外参，不是已核实的论文安装外参。
+这是可配置的虚拟扫描模式，不是 Livox MID-360 的精确光学/时序模型。
+所有射线在当前静态平面/轴对齐 box 场景取首次命中点，前方表面遮挡后面的表面。
+该后端尚未模拟机器人自身遮挡，不支持 mesh 或旋转障碍；扩展场景时必须扩展射线后端，不能退回高度真值。
+
+点云使用仿真位姿作为理想里程计融合到 3 cm 栅格、6×3 m 的逐环境地图。
+reset 清空对应环境地图，移动出地图中心安全范围时重新建图；只融合实测点。
+暂用几何融合与 9 cm 邻域最小值填补替代论文训练好的三分类神经网络，仍无证据的单元保持未知。
+未知单元在模型输入中编码为相对高度 -4 m；内部查询同时返回有效标志，供后续 planner 排除未知候选。
+目前未实现论文 DLIO、学习式不确定性融合或多层梯子保护先验，不能视为完整论文感知复现。
+`ElevationMap.integrate(ids, origin, points, hit)` 是点云入口，`grid_filter` 是后续学习式地图过滤接口。
+Stage 2/3 应沿用该入口与 `query_snapshot`，不额外访问地形真值。
+
+replay 为每条 transition 保存 187 个 FP16 世界高度（NaN 表示未知）及 5 维 FP32 地图锚点。
+4096 环境、1000 步 buffer 的额外存储约 1.50 GiB；地图、快照都不跨 episode 复用。
+模型输入在查询时将未知值转为有限哨兵值，NaN 不会直接进入网络。
+这些感知状态会参与 WM 窗口、actor 起点、critic 和镜像增强。
+
+查看头部雷达与采样射线：
+```bash
+python tools/play_motion.py --scene assets/acp_stairs/scene.xml --motion assets/acp_stairs/reference.npz --lidar --loop
+python tools/play_motion.py --scene assets/acp_stairs/scene.xml --motion assets/acp_stairs/reference.npz --lidar --headless --snapshot outputs/head_lidar_preview.png
+```
+蓝色圆柱是随头部运动的可视化传感器（不额外增加质量），绿色线表示命中，淡蓝线表示未命中，红点表示回波。
+界面仅抽样显示最多 64 条射线，实际测量仍使用配置的全部射线。
+ONNX 导出保存 LiDAR 配置，MuJoCo 播放使用无 Torch 的同类点云地图构建输入并显示射线。
+
+接触标注必须针对最终场景和机器人重新生成。工具只使用碰撞几何，检查距离见证点位于地形表面，
+容差 15 mm、最大允许穿透 5 mm、身体原点速度不超过 0.3 m/s，并保留至少 0.2 s 的接触段。
+未来 1.5 s 内优先选择最早有效段，以接触段起始地形点作为目标；这是可检查的几何近似，非力传感真值。
+加载时校验地形参数和机器人 XML 哈希，场景改变后须重新标注。
 reset 水平平移为 0，roll/pitch 扰动为 0，yaw 为 ±0.02 rad（约 ±1.15°），
 根高度为 ±0.005 m，关节初始角噪声为 ±0.02 rad。
 随机起点不再按脚底高度或参考接触标签筛选；腾空帧也可用于初始化。

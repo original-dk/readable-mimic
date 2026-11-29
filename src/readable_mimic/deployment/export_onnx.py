@@ -22,11 +22,14 @@ def export_policy(checkpoint_path, config_path, output_path):
     config = load_config(config_path, restore_training_config=False)
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     actor_config = checkpoint["config"]
+    if actor_config.get("policy_command") == "contact" and actor_config.get("terrain_source") != "lidar":
+        raise ValueError("This contact checkpoint predates LiDAR inputs; train a new LiDAR policy")
     from readable_mimic.terrain import configure_scene
     robot = configure_scene(get_robot(actor_config["robot"]), config)
     num_joints = robot.num_joints
     observation_dim = compute_observation_dim(num_joints)
-    command_dim = compute_command_dim(num_joints, actor_config["goal_frames"])
+    contact_conditioned = actor_config.get("policy_command", "motion") == "contact"
+    command_dim = compute_command_dim(num_joints, actor_config["goal_frames"], contact_conditioned)
     actor = Actor(
         observation_dim,
         command_dim,
@@ -73,6 +76,11 @@ def export_policy(checkpoint_path, config_path, output_path):
         np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=2e-4)
     print("Actor verified; preparing motion reference...", flush=True)
     motion = ReferenceMotion.from_dir(config.motion_dir, robot, Kinematics(robot, "cpu"), "cpu")
+    from readable_mimic.contact_inputs import attach_contact_inputs
+    config.policy_command = actor_config.get("policy_command", "motion")
+    config.lidar = actor_config.get("lidar", {})
+    config.contact_goal_lookahead_s = actor_config.get("contact_goal_lookahead_s", 1.)
+    attach_contact_inputs(motion, robot, config)
     motion_path = output.with_suffix(".motion.npz")
     frames = torch.arange(len(motion.base_pos_w))
     state = motion.ref_state(frames)
@@ -83,16 +91,27 @@ def export_policy(checkpoint_path, config_path, output_path):
     ))
     arrays["base_lin_vel"] = (world_to_base @ state[2].unsqueeze(-1)).squeeze(-1).numpy()
     arrays["base_ang_vel"] = (world_to_base @ state[3].unsqueeze(-1)).squeeze(-1).numpy()
+    if contact_conditioned:
+        arrays["contact_targets"] = motion.contact_targets.numpy()
+        arrays["target_valid"] = motion.contact_valid.numpy()
     np.savez_compressed(
         motion_path, names=np.array(motion.names), clip_start=motion.clip_start.numpy(),
         clip_end=motion.clip_end.numpy(), **arrays,
     )
+    try:
+        mjcf_path = os.path.relpath(robot.mjcf_path, output.parent)
+    except ValueError:  # Windows exports can reside on a different drive.
+        mjcf_path = str(Path(robot.mjcf_path).resolve())
     metadata = {
         "format_version": 1,
         "robot": robot.name,
         "terrain_boxes": list(robot.terrain_boxes),
+        "policy_command": actor_config.get("policy_command", "motion"),
+        "terrain_source": "lidar" if contact_conditioned else "none",
+        "lidar": actor_config.get("lidar", {}),
+        "contact_goal_lookahead_s": actor_config.get("contact_goal_lookahead_s", 1.),
         "actor_weights": "ema" if use_average else "actor",
-        "mjcf_path": os.path.relpath(robot.mjcf_path, output.parent),
+        "mjcf_path": mjcf_path,
         "motion_file": motion_path.name,
         "joint_names": list(robot.joint_names),
         "history_length": actor_config["hist"],

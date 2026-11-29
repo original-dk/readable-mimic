@@ -24,7 +24,23 @@ def compute_observation(
     ).astype(np.float32)
 
 
-def compute_command(motion, frame, end_frame, command_frames):
+def compute_command(motion, frame, end_frame, command_frames, *, settings=None, base_pos=None, base_rotation=None, terrain_scan=None):
+    if settings is not None and settings.get("policy_command", "motion") == "contact":
+        if base_pos is None or base_rotation is None:
+            raise ValueError("Contact deployment requires the current robot base pose")
+        world_to_yaw = yaw_matrix(base_rotation).T
+        if terrain_scan is None:
+            raise ValueError("Contact deployment requires a LiDAR map scan; geometry fallback is disabled")
+        heights = np.asarray(terrain_scan).reshape(63)
+        targets = (motion["contact_targets"][frame] - base_pos) @ world_to_yaw.T
+        valid = motion["target_valid"][frame] & (np.abs(targets[:, 0]) <= .8) & (np.abs(targets[:, 1]) <= .5)
+        targets = np.where(valid[:, None], targets, 0.)
+        goal_frame = min(frame + round(settings.get("contact_goal_lookahead_s", 1.) / .02), end_frame)
+        delta = (world_to_yaw @ (motion["base_pos_w"][goal_frame] - base_pos))[:2]
+        direction = delta / max(np.linalg.norm(delta), .3)
+        relative = world_to_yaw @ yaw_matrix(motion["base_rot_mat_w"][goal_frame])
+        heading = np.arctan2(relative[1, 0], relative[0, 0])
+        return np.concatenate((heights, targets.ravel(), direction, [heading])).astype(np.float32)[None]
     future = np.minimum(frame + np.arange(1, command_frames + 1), end_frame)
     world_to_heading = yaw_matrix(motion["base_rot_mat_w"][frame]).T
     return (

@@ -13,7 +13,7 @@
   "utd": 0.4,
   "horizon": 64,
   "goal_frames": 10,
-  "hist": 10,
+  "hist": 5,
   "wm_window": 8,
   "wm_batches": 5,
   "wm_batch": 2048,
@@ -43,7 +43,7 @@
   "lr_decay_len": 300,
   "lr_decay_by": 1400,
   "ref_contact_fix": true,
-  "pi_ref_skip": true,
+  "pi_ref_skip": false,
   "lr_decay_iters": 250000,
   "ckpt_every": 100,
   "ckpt_minutes": 0,
@@ -54,7 +54,7 @@
   "compile_actor": false,
   "allow_tf32": true,
   "motion_dir": "assets/acp_stairs",
-  "log_dir": "runs/stairs_tracking",
+  "log_dir": "runs/stairs_lidar",
   "seed": 0,
   "resume": null,
   "amp": "none",
@@ -164,9 +164,33 @@
     "model_resets": true,
     "reset_interval": 2000,
     "reset_horizon": 32,
-    "rank_batch": 32768,
+    "rank_batch": 128,
     "hard_fraction": 0.05,
     "reset_tail": 50
   },
-  "scene_path": "assets/acp_stairs/scene.xml"
+  "scene_path": "assets/acp_stairs/scene.xml",
+  "policy_command": "contact",
+  "contact_goal_lookahead_s": 1.0,
+  "lidar": {
+    "body": "head_link",
+    "offset": [
+      0.0,
+      0.0,
+      0.56
+    ],
+    "rays": 20000,
+    "frequency": 10.0,
+    "range_min": 0.1,
+    "range_max": 6.0,
+    "elevation_min": -7.0,
+    "elevation_max": 52.0,
+    "resolution": 0.03,
+    "noise_std": 0.0,
+    "rotation_rpy_deg": [
+      180.0,
+      30.0,
+      0.0
+    ]
+  },
+  "terrain_source": "lidar"
 }

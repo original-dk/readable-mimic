@@ -1,11 +1,11 @@
-"""Single-motion stair tracking keeps the original actor command interface."""
+"""Single-motion stair tracking with ACP contact and terrain inputs."""
 from pathlib import Path
 import pytest
 import torch
 
 from readable_mimic.config import load_config
 from readable_mimic.trainer import Trainer
-from readable_mimic.terrain import height_at, scene_pose
+from readable_mimic.terrain import height_at, height_scan
 
 
 @pytest.fixture
@@ -35,7 +35,10 @@ def test_stairs_reference_reset_and_actor_interface(stairs_trainer):
     xy = torch.tensor([[0., 0.], [1.5, 0.], [1.9, 0.], [2.5, 0.], [2.5, 1.]])
     torch.testing.assert_close(height_at(xy, trainer.robot.terrain_boxes), torch.tensor([0., .135, .27, .405, 0.]))
     state = trainer.motion.ref_state(torch.tensor([0, 340]))
-    assert scene_pose(state).shape == (2, 4)
+    assert height_scan(state, trainer.robot.terrain_boxes).shape == (2, 187)
+    assert trainer.actor.history_length == 5
+    assert trainer.actor.ref_joint_pos_offset is None
+    assert trainer.actor.command_normalizer.mean.shape[-1] == 93
 
 
 def test_reset_sampling_ignores_contact_labels(stairs_trainer):
@@ -60,6 +63,7 @@ def test_real_genesis_stairs_collection_and_learning(stairs_trainer):
         trainer.collect(4)
         assert all(torch.isfinite(value).all() for value in trainer.updates.update_world_model())
         assert all(torch.isfinite(value).all() for value in trainer.updates.update_actor())
+        assert torch.isfinite(trainer.updates.rank_reference(torch.tensor([0, 150]), 3)).all()
     finally:
         gs.destroy()
 
@@ -81,5 +85,8 @@ def test_stairs_world_model_compiles(stairs_trainer):
     xi = trainer.xi_center.expand(2, -1)
     previous_target = state[4]
     compiled = torch.compile(trainer.world_model.inputs, backend="aot_eager", fullgraph=True)
-    expected = trainer.world_model.inputs(state, action, action, xi, previous_target)
-    torch.testing.assert_close(compiled(state, action, action, xi, previous_target), expected)
+    from readable_mimic.lidar import LidarPerception
+    sensor = LidarPerception(trainer.robot, trainer.kinematics, 2, "cpu", {**trainer.config.lidar, "rays": 2048})
+    context = sensor.update(state, torch.arange(2))
+    expected = trainer.world_model.inputs(state, action, action, xi, previous_target, *context)
+    torch.testing.assert_close(compiled(state, action, action, xi, previous_target, *context), expected)

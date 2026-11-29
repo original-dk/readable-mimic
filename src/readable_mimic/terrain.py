@@ -71,8 +71,17 @@ def height_at(xy, boxes):
     return height
 
 
-def scene_pose(state):
-    return torch.cat((state[0][..., :2], state[1][..., :2, 0]), -1)
+def height_scan(state, boxes, shape=(17, 11)):
+    """Base-relative elevations on a 10 cm grid aligned with the current base yaw."""
+    from .rotations import yaw_mat
+    p, rotation = state[:2]
+    nx, ny = shape
+    x = (torch.arange(nx, device=p.device, dtype=p.dtype) - (nx - 1) / 2) * .1
+    y = (torch.arange(ny, device=p.device, dtype=p.dtype) - (ny - 1) / 2) * .1
+    gx, gy = torch.meshgrid(x, y, indexing="ij")
+    grid = torch.stack((gx.flatten(), gy.flatten(), torch.zeros_like(gx).flatten()), -1)
+    world = p.unsqueeze(-2) + grid @ yaw_mat(rotation).transpose(-1, -2)
+    return height_at(world[..., :2], boxes) - p[..., 2:3]
 
 
 def attach_contact_labels(motion):

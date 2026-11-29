@@ -136,6 +136,10 @@ def play(model_path, motions="all", duration=30.0, seed=0, headless=False, mjcf_
     previous_target = np.zeros(len(joint_qpos_indices), dtype=np.float64)
     delay_steps = int(dr["action_delay_ms"] / 5)
     last_action = np.zeros(len(joint_qpos_indices), dtype=np.float32)
+    lidar = None
+    if settings.get("policy_command", "motion") == "contact":
+        from .lidar import NativeLidar
+        lidar = NativeLidar(model, data, settings)
 
     def get_observation(frame):
         base = data.qpos[base_qpos_indices]
@@ -165,6 +169,8 @@ def play(model_path, motions="all", duration=30.0, seed=0, headless=False, mjcf_
         last_action.fill(0)
         previous_target[:] = data.qpos[joint_qpos_indices]
         mujoco.mj_forward(model, data)
+        if lidar is not None:
+            lidar.reset(data.qpos[base_qpos_indices[:3]])
         observation_history = np.repeat(
             get_observation(frame)[None, None, :], settings["history_length"], axis=1
         )
@@ -199,9 +205,16 @@ def play(model_path, motions="all", duration=30.0, seed=0, headless=False, mjcf_
                 if viewer is not None and (not viewer.is_running()):
                     return summaries
                 wall_start = time.perf_counter()
+                terrain_scan = None
+                if lidar is not None:
+                    terrain_scan = lidar.scan(data.qpos[base_qpos_indices[:3]], rotation_matrix(data.qpos[base_qpos_indices[3:]]))
                 policy_inputs = {
                     "observation_history": observation_history.astype(np.float32),
-                    "command": compute_command(motion, frame, end, settings["command_frames"]),
+                    "command": compute_command(
+                        motion, frame, end, settings["command_frames"], settings=settings,
+                        base_pos=data.qpos[base_qpos_indices[:3]],
+                        base_rotation=rotation_matrix(data.qpos[base_qpos_indices[3:]]), terrain_scan=terrain_scan,
+                    ),
                 }
                 action = policy.run(["action"], policy_inputs)[0][0]
                 if not np.isfinite(action).all():
@@ -232,6 +245,10 @@ def play(model_path, motions="all", duration=30.0, seed=0, headless=False, mjcf_
                 )
                 if viewer is not None:
                     mujoco.mj_kinematics(model, data)
+                    if lidar is not None:
+                        from .lidar import draw_lidar
+                        with viewer.lock():
+                            draw_lidar(viewer.user_scn, lidar)
                     viewer.sync(state_only=True)
                 if done:
                     frame, observation_history = reset(start, end)

@@ -198,7 +198,11 @@ def render_motion(
     clip_start = int(motion.clip_start[clip_index])
     with writer_context as writer:
         for step_index in range(steps):
-            command = transforms.compute_command(env.motion_frame_index, command_frame_offsets, motion)
+            command = transforms.compute_command(
+                env.motion_frame_index, command_frame_offsets, motion,
+                env.state() if getattr(motion, "contact_conditioned", False) else None,
+                getattr(env, "terrain_map", None), getattr(env, "terrain_pose", None),
+            )
             transition = env.step(actor(history, command))
             reward_sum += transition["reward"].sum()
             robot_state = env.state()
@@ -285,6 +289,8 @@ def main(argv=None):
     config = load_config(arguments.config, restore_training_config=False)
     checkpoint = torch.load(arguments.checkpoint, map_location="cpu", weights_only=False)
     actor_config = checkpoint["config"]
+    if actor_config.get("policy_command") == "contact" and actor_config.get("terrain_source") != "lidar":
+        raise ValueError("This contact checkpoint predates LiDAR inputs; train a new LiDAR policy")
     if actor_config["robot"] != config.robot:
         raise ValueError("Checkpoint robot does not match config.robot.")
     torch.manual_seed(arguments.seed)
@@ -308,10 +314,15 @@ def main(argv=None):
     kinematics = Kinematics(robot, config.device)
     motion_dir = arguments.motion_dir if arguments.motion_dir is not None else config.motion_dir
     motion = load_evaluation_motion(motion_dir, robot, kinematics, config.device, arguments.motions)
+    from .contact_inputs import attach_contact_inputs
+    config.policy_command = actor_config.get("policy_command", "motion")
+    config.contact_goal_lookahead_s = actor_config.get("contact_goal_lookahead_s", 1.0)
+    config.lidar = actor_config.get("lidar", {})
+    attach_contact_inputs(motion, robot, config)
     history_length, command_frames = (actor_config["hist"], actor_config["goal_frames"])
     actor = Actor(
         transforms.compute_observation_dim(robot.num_joints),
-        transforms.compute_command_dim(robot.num_joints, command_frames),
+        transforms.compute_command_dim(robot.num_joints, command_frames, config.policy_command == "contact"),
         robot.num_joints,
         history_length=history_length,
         encoder_hidden_dims=tuple(map(int, actor_config["enc_hidden"].split(","))),

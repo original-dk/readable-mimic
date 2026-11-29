@@ -35,7 +35,7 @@ def load_motion(motion_path, fps=None):
     return qpos, float(fps)
 
 
-def play(motion_path, mjcf_path, fps=None, loop=False, headless=False):
+def play(motion_path, mjcf_path, fps=None, loop=False, headless=False, lidar=False, lidar_settings=None, snapshot=None, snapshot_frame=160):
     qpos, fps = load_motion(motion_path, fps)
     quaternion_norm = np.linalg.norm(qpos[:, 3:7], axis=1, keepdims=True)
     if np.any(quaternion_norm < 1e-8):
@@ -63,6 +63,10 @@ def play(motion_path, mjcf_path, fps=None, loop=False, headless=False):
     if model.nq != 36 or model.jnt_type[0] != mujoco.mjtJoint.mjJNT_FREE:
         raise ValueError("Expected the project's floating-base G1 29-DoF MJCF in CSV joint order")
     data = mujoco.MjData(model)
+    sensor = None
+    if lidar:
+        from readable_mimic.deployment.lidar import NativeLidar
+        sensor = NativeLidar(model, data, {"lidar": lidar_settings or {}, "control_dt": 1 / fps})
     viewer = None
     try:
         if not headless:
@@ -84,7 +88,27 @@ def play(motion_path, mjcf_path, fps=None, loop=False, headless=False):
                 data.qpos[:] = frame_qpos
                 data.time = frame_index / fps
                 mujoco.mj_forward(model, data)
+                if sensor is not None:
+                    if frame_index == 0:
+                        sensor.reset(data.qpos[:3])
+                    sensor.scan(data.qpos[:3], data.xmat[model.jnt_bodyid[0]].reshape(3, 3))
+                if snapshot is not None and frame_index == min(snapshot_frame, len(qpos) - 1):
+                    import imageio.v3 as iio
+                    from readable_mimic.deployment.lidar import draw_lidar
+                    with mujoco.Renderer(model, height=480, width=640) as renderer:
+                        camera = mujoco.MjvCamera()
+                        camera.lookat[:] = data.qpos[:3] + [0, 0, .25]
+                        camera.distance, camera.azimuth, camera.elevation = 4., 130., -18.
+                        renderer.update_scene(data, camera=camera)
+                        if sensor is not None:
+                            draw_lidar(renderer.scene, sensor, append=True)
+                        Path(snapshot).parent.mkdir(parents=True, exist_ok=True)
+                        iio.imwrite(snapshot, renderer.render())
                 if viewer is not None:
+                    if sensor is not None:
+                        from readable_mimic.deployment.lidar import draw_lidar
+                        with viewer.lock():
+                            draw_lidar(viewer.user_scn, sensor)
                     viewer.sync(state_only=True)
                     remaining = start + (frame_index + 1) / fps - time.perf_counter()
                     if remaining > 0:
@@ -106,9 +130,13 @@ def main():
     parser.add_argument(
         "--headless", action="store_true", help="Validate playback without a window or waiting"
     )
+    parser.add_argument("--lidar", action="store_true", help="Show head-mounted virtual LiDAR and terrain rays")
+    parser.add_argument("--lidar-rays", type=int, default=20000, help="Measurement rays per scan; display is subsampled")
+    parser.add_argument("--snapshot", type=Path, help="Save one offscreen preview PNG")
+    parser.add_argument("--snapshot-frame", type=int, default=160)
     args = parser.parse_args()
     try:
-        play(args.motion, args.mjcf, args.fps, args.loop, args.headless)
+        play(args.motion, args.mjcf, args.fps, args.loop, args.headless, args.lidar, {"rays": args.lidar_rays}, args.snapshot, args.snapshot_frame)
     except KeyboardInterrupt:
         print("\nPlayback interrupted.", flush=True)
 

@@ -91,8 +91,8 @@ def apply_observation_noise(observation: torch.Tensor, noise_limits) -> torch.Te
     return observation + (2 * torch.rand_like(observation) - 1) * noise_limits
 
 
-def compute_command_dim(num_joints, command_frames) -> int:
-    return command_frames * (15 + 2 * num_joints)
+def compute_command_dim(num_joints, command_frames, contact_conditioned=False) -> int:
+    return 93 if contact_conditioned else command_frames * (15 + 2 * num_joints)
 
 
 def compute_future_motion_frames(motion_frame_index, command_frame_offsets, motion) -> torch.Tensor:
@@ -101,8 +101,13 @@ def compute_future_motion_frames(motion_frame_index, command_frame_offsets, moti
     return torch.minimum(future_frames, clip_end_frames[..., None])
 
 
-def compute_command(motion_frame_index: torch.Tensor, command_frame_offsets, motion) -> torch.Tensor:
-    """Future ref motion frames expressed relative to the current ref heading."""
+def compute_command(motion_frame_index: torch.Tensor, command_frame_offsets, motion, state=None, terrain_map=None, terrain_pose=None) -> torch.Tensor:
+    """Policy command; contact commands are expressed relative to the current robot pose."""
+    if getattr(motion, "contact_conditioned", False):
+        from .contact_inputs import contact_command
+        if state is None:
+            raise ValueError("Contact command requires current robot state")
+        return contact_command(state, motion_frame_index, motion, terrain_map, terrain_pose)
     future_frames = compute_future_motion_frames(motion_frame_index, command_frame_offsets, motion)
     base_heading_rot_mat_w = yaw_mat(motion.base_rotation(motion_frame_index))
     world_to_heading = base_heading_rot_mat_w.transpose(-1, -2).unsqueeze(1)
@@ -150,7 +155,10 @@ def compute_value_targets(state_values, detached_rewards, detached_terminations,
     return torch.stack(targets[::-1])
 
 
-def compute_critic_input(state, motion_frame_index, normalized_xi, command, task, init_root, init_f, previous_target=None):
+def compute_critic_input(state, motion_frame_index, normalized_xi, command, task, init_root, init_f, previous_target=None, last_action=None, terrain_map=None, terrain_pose=None):
+    if getattr(task.motion, "contact_conditioned", False):
+        from .contact_inputs import contact_critic_input
+        return contact_critic_input(state, motion_frame_index, normalized_xi, task, previous_target, last_action, terrain_map, terrain_pose)
     body = task.body_diff(state, motion_frame_index)
     base = task.base_diff(state, motion_frame_index, init_root, init_f)
     joint_pos, joint_vel = state[4:]
@@ -158,15 +166,17 @@ def compute_critic_input(state, motion_frame_index, normalized_xi, command, task
     features = torch.cat((joint_pos, joint_vel, joint_error, *(diff.flatten(-2) for diff in body),
                           *base, normalized_xi, command), -1)
     if task.terrain_boxes:
-        from .terrain import scene_pose
-        features = torch.cat((features, scene_pose(state)), -1)
+        from .terrain import height_scan
+        features = torch.cat((features, height_scan(state, task.terrain_boxes)), -1)
     if previous_target is not None:
         features = torch.cat((features, previous_target - joint_pos), -1)
     return features
 
 
-def compute_critic_input_dim(num_joints, num_tracked_bodies, xi_dim, command_dim, action_delay=False, scene_conditioned=False):
-    return 3 * num_joints + 12 * num_tracked_bodies + 12 + xi_dim + command_dim + (num_joints if action_delay else 0) + (4 if scene_conditioned else 0)
+def compute_critic_input_dim(num_joints, num_tracked_bodies, xi_dim, command_dim, action_delay=False, scene_conditioned=False, contact_conditioned=False):
+    if contact_conditioned:
+        return (3 * num_joints + 6) + 3 + 187 + (6 + 2 * num_joints) + 27 + 9 + xi_dim + (num_joints if action_delay else 0)
+    return 3 * num_joints + 12 * num_tracked_bodies + 12 + xi_dim + command_dim + (num_joints if action_delay else 0) + (187 if scene_conditioned else 0)
 
 
 def compute_observation_history(observation, history_length):
@@ -212,10 +222,12 @@ def compute_world_model_training_data(
     xi_center,
     xi_scale,
     previous_target=None,
+    terrain_map=None,
+    terrain_pose=None,
 ):
     normalized_xi = compute_normalized_xi(xi, xi_center, xi_scale)
     return (
-        world_model.inputs(initial_state, action, last_action, normalized_xi, previous_target),
+        world_model.inputs(initial_state, action, last_action, normalized_xi, previous_target, terrain_map, terrain_pose),
         world_model.targets(initial_state, next_state),
         world_model.increments(initial_state, next_state),
     )

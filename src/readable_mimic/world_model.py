@@ -22,9 +22,13 @@ class WorldModel(nn.Module):
         structured: bool = False,
         control_time_step: float = 0.02,
         scene_conditioned: bool = False,
+        terrain_boxes=(),
+        lidar_conditioned=False,
     ):
         super().__init__()
         self.scene_conditioned = scene_conditioned
+        self.terrain_boxes = terrain_boxes
+        self.lidar_conditioned = lidar_conditioned
         self.num_joints = num_joints
         self.use_last_action = use_last_action
         self.structured, self.control_time_step = (structured, control_time_step)
@@ -32,7 +36,7 @@ class WorldModel(nn.Module):
             transforms.compute_invariant_feature_dim(num_joints)
             + num_joints * (2 if use_last_action else 1)
             + xi_dim
-            + (4 if scene_conditioned else 0)
+            + (187 if scene_conditioned else 0)
         )
         self.output_dim = 3 + 3 + 3 + 3 + num_joints + num_joints
         self.network = mlp(
@@ -44,11 +48,16 @@ class WorldModel(nn.Module):
         self.output_normalizer = RunningNorm(self.output_dim, epsilon=0.0001)
         self.increment_normalizer = RunningNorm(self.output_dim, epsilon=0.0001)
 
-    def inputs(self, state, action, last_action, normalized_xi, previous_target=None):
+    def inputs(self, state, action, last_action, normalized_xi, previous_target=None, terrain_map=None, terrain_pose=None):
         features = transforms.compute_invariant_features(state)
         if self.scene_conditioned:
-            from .terrain import scene_pose
-            features = torch.cat((features, scene_pose(state)), -1)
+            from .terrain import height_scan
+            if self.lidar_conditioned:
+                from .lidar import query_snapshot
+                scan = query_snapshot(state, terrain_map, terrain_pose)[0]
+            else:
+                scan = height_scan(state, self.terrain_boxes)
+            features = torch.cat((features, scan), -1)
         if self.use_last_action:
             if previous_target is None:
                 raise ValueError("Delayed world model requires previous_target")
@@ -144,8 +153,8 @@ class WorldModel(nn.Module):
             -1,
         )
 
-    def step(self, state, action, last_action, normalized_xi, previous_target=None):
-        model_input = self.inputs(state, action, last_action, normalized_xi, previous_target)
+    def step(self, state, action, last_action, normalized_xi, previous_target=None, terrain_map=None, terrain_pose=None):
+        model_input = self.inputs(state, action, last_action, normalized_xi, previous_target, terrain_map, terrain_pose)
         normalized_output = self.network(self.input_normalizer(model_input))
         state_increments = normalized_output * self.output_normalizer.std() + self.output_normalizer.mean
         return self.integrate(state, state_increments)

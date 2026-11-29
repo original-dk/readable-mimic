@@ -36,9 +36,12 @@ class ReplayBuffer:
         window_length,
         history_length,
         action_delay=False,
+        lidar=False,
     ):
         self.capacity, self.num_envs, self.device = (capacity, num_envs, device)
         self.fields = fields(num_joints, xi_dim, action_delay)
+        if lidar:
+            self.fields.update(terrain_map=(187, torch.float16), terrain_pose=(5, torch.float32))
         self.data = {}
         for field_name, (shape, dtype) in self.fields.items():
             storage_shape = (capacity, num_envs) + ((shape,) if isinstance(shape, int) else shape)
@@ -81,6 +84,9 @@ class ReplayBuffer:
         }
         if "previous_target" in self.data:
             windows["previous_target"] = self.data["previous_target"][rows, window_env_indices]
+        if "terrain_map" in self.data:
+            windows["terrain_map"] = self.data["terrain_map"][rows, window_env_indices]
+            windows["terrain_pose"] = self.data["terrain_pose"][rows, window_env_indices]
         cut_mask = windows["transition_cut"].float()
         mask = torch.cumprod(
             torch.cat((torch.ones(batch_size, 1, device=self.device), 1 - cut_mask[:, :-1]), -1), -1
@@ -104,4 +110,7 @@ class ReplayBuffer:
         history = {field: self.data[field][history_rows, env_indices[:, None]] for field in fields}
         if "previous_target" in self.data:
             start["previous_target"] = self.data["previous_target"][row_indices, env_indices]
+        if "terrain_map" in self.data:
+            start["terrain_map"] = self.data["terrain_map"][row_indices, env_indices]
+            start["terrain_pose"] = self.data["terrain_pose"][row_indices, env_indices]
         return (start, history)

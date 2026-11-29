@@ -63,6 +63,11 @@ class TrackingEnv:
             from .failure_reset import FailureReset
 
             self.failure_reset = FailureReset(motion, num_envs, failure_reset_fraction, max_episode_steps)
+        self.perception = None
+        self.terrain_map = self.terrain_pose = None
+        if getattr(motion, "contact_conditioned", False):
+            from .lidar import LidarPerception
+            self.perception = LidarPerception(robot, motion.kinematics, num_envs, device, motion.lidar_settings)
         self.reset(torch.arange(num_envs, device=device))
         self.observation_noise_limits = transforms.compute_observation_noise_limits(
             robot.observation_noise, robot.num_joints
@@ -141,6 +146,8 @@ class TrackingEnv:
         self.previous_target[env_indices] = joint_pos
         self.last_action[env_indices] = 0
         self.episode_return[env_indices] = 0
+        if self.perception is not None:
+            self.terrain_map, self.terrain_pose = self.perception.update(self.state(), reset_ids=env_indices)
         if not self.evaluation:
             randomize_joint_pos_offsets(self.xi, env_indices, self.joint_pos_offset_limits)
             if self.robot_description.has_action_delay:
@@ -175,12 +182,16 @@ class TrackingEnv:
         joint_pos_offset = self.xi[:, 1 : 1 + self.num_joints]
         target_joint_pos = self.default_joint_pos + joint_pos_offset + self.action_scale * action
         previous_target = self.previous_target.clone()
+        terrain_map = self.terrain_map.clone() if self.terrain_map is not None else None
+        terrain_pose = self.terrain_pose.clone() if self.terrain_pose is not None else None
         if self.robot_description.has_action_delay:
             self.simulation.step(target_joint_pos, previous_target, self.xi[:, -1].long())
         else:
             self.simulation.step(target_joint_pos)
         self.previous_target = target_joint_pos.clone()
         next_state = self.state()
+        if self.perception is not None:
+            self.terrain_map, self.terrain_pose = self.perception.update(next_state)
         next_motion_frame_index = motion_frame_index + 1
         self.timer.record("collect_physics")
         reward, termination = self.reward_and_termination(
@@ -206,6 +217,8 @@ class TrackingEnv:
             done=done,
             transition_cut=done,
         )
+        if terrain_map is not None:
+            transition.update(terrain_map=terrain_map, terrain_pose=terrain_pose)
         if self.failure_reset is not None:
             self.failure_reset.observe(next_motion_frame_index, termination, done)
         self.motion_frame_index = next_motion_frame_index

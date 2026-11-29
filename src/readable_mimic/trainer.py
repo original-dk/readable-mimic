@@ -50,6 +50,8 @@ class Trainer:
         self.motion = ReferenceMotion.from_dir(config.motion_dir, self.robot, self.kinematics, self.device)
         if self.robot.terrain_boxes:
             attach_contact_labels(self.motion)
+        from .contact_inputs import attach_contact_inputs
+        attach_contact_inputs(self.motion, self.robot, config)
         self.xi_dim = compute_xi_dim(self.robot)
         self.joint_pos_offset_limits = joint_pos_offset_limits(self.robot, self.device)
         self.xi_center, self.xi_scale = transforms.compute_xi_normalization(
@@ -69,12 +71,14 @@ class Trainer:
         if config.ref_contact_fix and not self.robot.terrain_boxes:
             self.motion.set_ref_foot_contact(self.task.feet)
         joint_count = self.robot.num_joints
-        command_dim = transforms.compute_command_dim(self.robot.num_joints, config.goal_frames)
+        command_dim = transforms.compute_command_dim(self.robot.num_joints, config.goal_frames, config.policy_command == "contact")
         self.world_model = WorldModel(
             joint_count,
             self.xi_dim,
             use_last_action=self.robot.has_action_delay,
             scene_conditioned=bool(self.robot.terrain_boxes),
+            terrain_boxes=self.robot.terrain_boxes,
+            lidar_conditioned=config.policy_command == "contact",
             hidden_dims=self.widths(config.wm_hidden),
             structured=config.wm_structured,
             control_time_step=CONTROL_DT,
@@ -90,7 +94,7 @@ class Trainer:
         ).to(self.device)
         self.critic = Critic(
             transforms.compute_critic_input_dim(
-                joint_count, len(self.robot.tracked_bodies), self.xi_dim, command_dim, self.robot.has_action_delay, bool(self.robot.terrain_boxes)
+                joint_count, len(self.robot.tracked_bodies), self.xi_dim, command_dim, self.robot.has_action_delay, bool(self.robot.terrain_boxes), config.policy_command == "contact"
             )
         ).to(self.device)
         self.world_model_optimizer = make_optimizer(
@@ -128,6 +132,7 @@ class Trainer:
             window_length=config.wm_window,
             history_length=config.hist,
             action_delay=self.robot.has_action_delay,
+            lidar=config.policy_command == "contact",
         )
         self.observation_history = torch.zeros(
             config.num_envs, config.hist, self.observation_dim, device=self.device
@@ -217,7 +222,9 @@ class Trainer:
                 self.observation_history, observation, self.env.episode_step == 0
             )
             command = transforms.compute_command(
-                self.env.motion_frame_index, self.command_frame_offsets, self.motion
+                self.env.motion_frame_index, self.command_frame_offsets, self.motion,
+                self.env.state() if self.config.policy_command == "contact" else None,
+                getattr(self.env, "terrain_map", None), getattr(self.env, "terrain_pose", None),
             )
             self.actor.observation_normalizer.update(observation)
             self.actor.command_normalizer.update(command)
@@ -244,6 +251,7 @@ class Trainer:
                 self.xi_center,
                 self.xi_scale,
                 previous_target=transition.get("previous_target"),
+                terrain_map=transition.get("terrain_map"), terrain_pose=transition.get("terrain_pose"),
             )
             self.world_model.input_normalizer.update(inputs)
             self.world_model.output_normalizer.update(targets)
