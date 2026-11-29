@@ -619,3 +619,8 @@ actor 保持原参考运动 command 与 proprioception，world model / critic �
 reset 水平平移为 0，roll/pitch 扰动为 0，yaw 为 ±0.02 rad（约 ±1.15°），
 根高度为 ±0.005 m，关节初始角噪声为 ±0.02 rad。
 合法起点使用处理后 motion 的参考脚接触标签。成功上楼还需在训练后进行物理评估。
+
+楼梯配置暂设 `compile_actor=false`，绕开已报告的 Triton 反向内核编译失败；
+该开关同时关闭采样 reward、imagined reward 和 critic 特征等相关编译路径，
+不改变奖励公式和模型输入。`compile_world_model=true` 保留世界模型编译。
+这是编译兼容处理，可能降低训练速度；尚未定位具体的 CUDA/Triton 根因。

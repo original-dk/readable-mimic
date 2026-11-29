@@ -51,7 +51,7 @@
   "log_every": 50,
   "profile_speed": true,
   "compile_world_model": true,
-  "compile_actor": true,
+  "compile_actor": false,
   "allow_tf32": true,
   "motion_dir": "assets/acp_stairs",
   "log_dir": "runs/stairs_tracking",
