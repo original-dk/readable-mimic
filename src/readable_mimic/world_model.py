@@ -21,8 +21,10 @@ class WorldModel(nn.Module):
         hidden_dims=(2048, 2048, 2048),
         structured: bool = False,
         control_time_step: float = 0.02,
+        scene_conditioned: bool = False,
     ):
         super().__init__()
+        self.scene_conditioned = scene_conditioned
         self.num_joints = num_joints
         self.use_last_action = use_last_action
         self.structured, self.control_time_step = (structured, control_time_step)
@@ -30,6 +32,7 @@ class WorldModel(nn.Module):
             transforms.compute_invariant_feature_dim(num_joints)
             + num_joints * (2 if use_last_action else 1)
             + xi_dim
+            + (4 if scene_conditioned else 0)
         )
         self.output_dim = 3 + 3 + 3 + 3 + num_joints + num_joints
         self.network = mlp(
@@ -42,19 +45,23 @@ class WorldModel(nn.Module):
         self.increment_normalizer = RunningNorm(self.output_dim, epsilon=0.0001)
 
     def inputs(self, state, action, last_action, normalized_xi, previous_target=None):
+        features = transforms.compute_invariant_features(state)
+        if self.scene_conditioned:
+            from .terrain import scene_pose
+            features = torch.cat((features, scene_pose(state)), -1)
         if self.use_last_action:
             if previous_target is None:
                 raise ValueError("Delayed world model requires previous_target")
             return torch.cat(
                 (
-                    transforms.compute_invariant_features(state),
+                    features,
                     action,
                     previous_target - state[4],
                     normalized_xi,
                 ),
                 -1,
             )
-        return torch.cat((transforms.compute_invariant_features(state), action, normalized_xi), -1)
+        return torch.cat((features, action, normalized_xi), -1)
 
     NEW_VELOCITY_WEIGHT = 0.625
 

@@ -1,4 +1,4 @@
-"""Kinematic playback of G1 CSV: base_pos_w, base_quat_xyzw, joint_pos (30 Hz)."""
+"""Kinematic playback of G1 CSV (xyzw, 30 Hz) or processed NPZ (qpos wxyz, metadata fps)."""
 
 import argparse
 from pathlib import Path
@@ -10,34 +10,55 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def play(motion_path, mjcf_path, fps=30.0, loop=False, headless=False):
+def load_motion(motion_path, fps=None):
+    path = Path(motion_path)
+    if path.suffix.lower() == ".npz":
+        import json
+        with np.load(path, allow_pickle=False) as archive:
+            qpos = archive["qpos"].copy()
+            metadata = json.loads(str(archive["metadata"])) if "metadata" in archive else {}
+        if fps is None:
+            if "fps" not in metadata:
+                raise ValueError("NPZ requires metadata.fps or an explicit --fps")
+            fps = metadata["fps"]
+    else:
+        motion = np.loadtxt(path, delimiter=",", ndmin=2)
+        qpos = motion.copy()
+        if qpos.shape[1] != 36:
+            raise ValueError("Expected 36 CSV columns")
+        qpos[:, 3:7] = motion[:, [6, 3, 4, 5]]
+        fps = 30.0 if fps is None else fps
     if not np.isfinite(fps) or fps <= 0:
         raise ValueError("fps must be finite and positive")
-    motion = np.loadtxt(motion_path, delimiter=",", ndmin=2)
-    if motion.shape[1] != 36 or not np.isfinite(motion).all():
-        raise ValueError("Expected 36 finite columns: base_pos_w[3], base_quat_xyzw[4], joint_pos[29]")
-    qpos = motion.copy()
-    # CSV stores xyzw; the MuJoCo floating joint stores wxyz.
-    qpos[:, 3:7] = motion[:, [6, 3, 4, 5]]
+    if qpos.ndim != 2 or qpos.shape[1] != 36 or len(qpos) == 0 or not np.isfinite(qpos).all():
+        raise ValueError("Expected nonempty finite G1 qpos with 36 columns")
+    return qpos, float(fps)
+
+
+def play(motion_path, mjcf_path, fps=None, loop=False, headless=False):
+    qpos, fps = load_motion(motion_path, fps)
     quaternion_norm = np.linalg.norm(qpos[:, 3:7], axis=1, keepdims=True)
     if np.any(quaternion_norm < 1e-8):
         raise ValueError("Motion contains a zero quaternion")
     qpos[:, 3:7] /= quaternion_norm
 
     spec = mujoco.MjSpec.from_file(str(mjcf_path))
-    spec.add_texture(
-        name="ground_checker",
-        type=mujoco.mjtTexture.mjTEXTURE_2D,
-        builtin=mujoco.mjtBuiltin.mjBUILTIN_CHECKER,
-        width=300,
-        height=300,
-        rgb1=[0.2, 0.3, 0.4],
-        rgb2=[0.1, 0.2, 0.3],
-    )
-    ground_material = spec.add_material(name="ground_material", texuniform=True, texrepeat=[4, 4])
-    ground_material.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = "ground_checker"
-    spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_PLANE, size=[0, 0, 0.1], material="ground_material")
-    spec.worldbody.add_light(pos=[0, -3, 5], dir=[0, 0, -1])
+    has_ground = any(geom.type == mujoco.mjtGeom.mjGEOM_PLANE for geom in spec.geoms)
+    if not has_ground:
+        spec.add_texture(
+            name="ground_checker",
+            type=mujoco.mjtTexture.mjTEXTURE_2D,
+            builtin=mujoco.mjtBuiltin.mjBUILTIN_CHECKER,
+            width=300,
+            height=300,
+            rgb1=[0.2, 0.3, 0.4],
+            rgb2=[0.1, 0.2, 0.3],
+        )
+        ground_material = spec.add_material(name="ground_material", texuniform=True, texrepeat=[4, 4])
+        ground_material.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = "ground_checker"
+        spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_PLANE, size=[0, 0, 0.1], material="ground_material")
+    if not len(spec.lights):
+        spec.worldbody.add_light(pos=[0, -3, 5], dir=[0, 0, -1])
     model = spec.compile()
     if model.nq != 36 or model.jnt_type[0] != mujoco.mjtJoint.mjJNT_FREE:
         raise ValueError("Expected the project's floating-base G1 29-DoF MJCF in CSV joint order")
@@ -78,9 +99,9 @@ def play(motion_path, mjcf_path, fps=30.0, loop=False, headless=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--motion", default=ROOT / "data/100style/candidates/WalkingStickLeft_SR.csv")
-    parser.add_argument("--mjcf", type=Path, default=ROOT / "data/g1_description/g1_29dof.xml")
-    parser.add_argument("--fps", type=float, default=30)
+    parser.add_argument("--motion", default=ROOT / "data/amass/candidates/CMU__106__106_27_stageii.csv")
+    parser.add_argument("--mjcf", "--scene", dest="mjcf", type=Path, default=ROOT / "data/g1_description/g1_29dof.xml")
+    parser.add_argument("--fps", type=float, help="Override rate; CSV defaults to 30, NPZ uses metadata.fps")
     parser.add_argument("--loop", action="store_true")
     parser.add_argument(
         "--headless", action="store_true", help="Validate playback without a window or waiting"

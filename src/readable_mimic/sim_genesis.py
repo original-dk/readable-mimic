@@ -37,6 +37,8 @@ class GenesisSim:
             show_viewer=False,
         )
         self.ground = self.scene.add_entity(gs.morphs.Plane())
+        from .terrain import add_genesis_boxes
+        self.terrain_entities = add_genesis_boxes(self.scene, robot.terrain_boxes)
         self.robot = self.scene.add_entity(gs.morphs.MJCF(file=robot.mjcf_path, align=False))
         self.scene.build(n_envs=num_envs, env_spacing=(0.0, 0.0))
         joints = [self.robot.get_joint(name) for name in robot.joint_names]
@@ -106,10 +108,12 @@ class GenesisSim:
 
     def apply_xi(self, xi, randomize, ground_friction=None):
         robot = self.robot_description
-        self.ground.set_friction(
-            ground_friction if ground_friction is not None else
-            (robot.domain_randomization.friction_range[0] if randomize else 1.0)
+        terrain_friction = ground_friction if ground_friction is not None else (
+            robot.domain_randomization.friction_range[0] if randomize else 1.0
         )
+        self.ground.set_friction(terrain_friction)
+        for entity in self.terrain_entities:
+            entity.set_friction(terrain_friction)
         self.robot.set_friction(1.0)
         self.robot.set_friction_ratio(xi[:, :1].expand(-1, self.robot.n_links))
         self.robot.set_links_COM(

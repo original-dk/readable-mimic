@@ -19,6 +19,7 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
     path = Path(path).resolve()
     values = json.loads(path.read_text(encoding="utf-8"))
     values.setdefault("grad_optimization", {})
+    values.setdefault("scene_path", None)
     values.setdefault("resume", None)
     values.setdefault("failure_reset_fraction", values.get("fail_reset", 0.0))
     values.setdefault("ground_supported_reset", False)
@@ -49,7 +50,7 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
         values["motion_dir"] = str((path.parent / motion_directories).resolve())
     else:
         raise ValueError("motion_dir must be a directory string or a nonempty list of directories")
-    for key in ("log_dir", "resume"):
+    for key in ("log_dir", "resume", "scene_path"):
         if values[key] is not None:
             values[key] = str((path.parent / values[key]).resolve())
     if restore_training_config and values["resume"] is not None:

@@ -44,8 +44,12 @@ class Trainer:
             domain_randomization=DomainRandomizationConfig(**config.domain_randomization),
             observation_noise=ObservationNoiseConfig(**config.observation_noise),
         )
+        from .terrain import configure_scene, attach_contact_labels
+        self.robot = configure_scene(self.robot, config)
         self.kinematics = Kinematics(self.robot, self.device)
         self.motion = ReferenceMotion.from_dir(config.motion_dir, self.robot, self.kinematics, self.device)
+        if self.robot.terrain_boxes:
+            attach_contact_labels(self.motion)
         if config.ground_supported_reset:
             from .motion_starts import build_reset_starts
 
@@ -61,12 +65,12 @@ class Trainer:
         self.observation_noise_limits = transforms.compute_observation_noise_limits(
             self.robot.observation_noise, self.robot.num_joints
         ).to(self.device)
-        self.task = TrackingTask(self.kinematics, self.motion, RewardConfig(**config.reward))
+        self.task = TrackingTask(self.kinematics, self.motion, RewardConfig(**config.reward), self.robot.terrain_boxes)
         self.task.feet = [
             self.robot.tracked_bodies.index(name)
             for name in ("left_ankle_roll_link", "right_ankle_roll_link")
         ]
-        if config.ref_contact_fix:
+        if config.ref_contact_fix and not self.robot.terrain_boxes:
             self.motion.set_ref_foot_contact(self.task.feet)
         joint_count = self.robot.num_joints
         command_dim = transforms.compute_command_dim(self.robot.num_joints, config.goal_frames)
@@ -74,6 +78,7 @@ class Trainer:
             joint_count,
             self.xi_dim,
             use_last_action=self.robot.has_action_delay,
+            scene_conditioned=bool(self.robot.terrain_boxes),
             hidden_dims=self.widths(config.wm_hidden),
             structured=config.wm_structured,
             control_time_step=CONTROL_DT,
@@ -89,7 +94,7 @@ class Trainer:
         ).to(self.device)
         self.critic = Critic(
             transforms.compute_critic_input_dim(
-                joint_count, len(self.robot.tracked_bodies), self.xi_dim, command_dim, self.robot.has_action_delay
+                joint_count, len(self.robot.tracked_bodies), self.xi_dim, command_dim, self.robot.has_action_delay, bool(self.robot.terrain_boxes)
             )
         ).to(self.device)
         self.world_model_optimizer = make_optimizer(

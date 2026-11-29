@@ -157,13 +157,16 @@ def compute_critic_input(state, motion_frame_index, normalized_xi, command, task
     joint_error = task.motion.joint_position(motion_frame_index) - joint_pos
     features = torch.cat((joint_pos, joint_vel, joint_error, *(diff.flatten(-2) for diff in body),
                           *base, normalized_xi, command), -1)
+    if task.terrain_boxes:
+        from .terrain import scene_pose
+        features = torch.cat((features, scene_pose(state)), -1)
     if previous_target is not None:
         features = torch.cat((features, previous_target - joint_pos), -1)
     return features
 
 
-def compute_critic_input_dim(num_joints, num_tracked_bodies, xi_dim, command_dim, action_delay=False):
-    return 3 * num_joints + 12 * num_tracked_bodies + 12 + xi_dim + command_dim + (num_joints if action_delay else 0)
+def compute_critic_input_dim(num_joints, num_tracked_bodies, xi_dim, command_dim, action_delay=False, scene_conditioned=False):
+    return 3 * num_joints + 12 * num_tracked_bodies + 12 + xi_dim + command_dim + (num_joints if action_delay else 0) + (4 if scene_conditioned else 0)
 
 
 def compute_observation_history(observation, history_length):

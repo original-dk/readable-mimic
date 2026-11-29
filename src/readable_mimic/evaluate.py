@@ -303,6 +303,8 @@ def main(argv=None):
             robot, center_of_mass_body=dr["center_of_mass_body"],
             domain_randomization=replace(robot.domain_randomization, action_delay_max_ms=delay_max_ms),
         )
+    from .terrain import configure_scene, add_boxes
+    robot = configure_scene(robot, config)
     kinematics = Kinematics(robot, config.device)
     motion_dir = arguments.motion_dir if arguments.motion_dir is not None else config.motion_dir
     motion = load_evaluation_motion(motion_dir, robot, kinematics, config.device, arguments.motions)
@@ -318,7 +320,7 @@ def main(argv=None):
     ).to(config.device)
     actor.load_state_dict(select_actor_weights(checkpoint))
     actor.eval()
-    task = TrackingTask(kinematics, motion, RewardConfig(**config.reward))
+    task = TrackingTask(kinematics, motion, RewardConfig(**config.reward), robot.terrain_boxes)
     env = TrackingEnv(
         config.simulation,
         1,
@@ -365,6 +367,7 @@ def main(argv=None):
         return
 
     render_spec = mujoco.MjSpec.from_file(robot.mjcf_path)
+    add_boxes(render_spec, robot.terrain_boxes)
     render_spec.add_texture(
         name="render_checker",
         type=mujoco.mjtTexture.mjTEXTURE_2D,

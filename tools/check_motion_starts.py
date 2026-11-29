@@ -42,7 +42,12 @@ def main(argv=None):
         if not configured or any(not isinstance(path, str) or not path.strip() for path in configured):
             parser.error("motion_dir must be a directory or a nonempty list of directories")
         directories = [(args.config.resolve().parent / path).resolve() for path in configured]
-    robot = get_robot(config["robot"])
+    from types import SimpleNamespace
+    from readable_mimic.terrain import configure_scene, attach_contact_labels
+    scene_path = config.get("scene_path")
+    if scene_path is not None:
+        scene_path = str((args.config.resolve().parent / scene_path).resolve())
+    robot = configure_scene(get_robot(config["robot"]), SimpleNamespace(scene_path=scene_path))
     files = ReferenceMotion.find_files([str(path) for path in directories], robot)
     model, joint_indices, _ = smoothing_model(robot.mjcf_path, robot.name)
     foot_bodies = config.get("reset_foot_bodies", ["left_ankle_roll_link", "right_ankle_roll_link"])
@@ -52,7 +57,12 @@ def main(argv=None):
     motions = []
     for path in files:
         motion = ReferenceMotion([path], None, "cpu", robot.load_motion)
-        heights = clip_foot_heights(motion, 0, motion.num_frames, model, joint_indices, foot_bodies)
+        if getattr(robot, "terrain_boxes", ()):
+            attach_contact_labels(motion)
+            supported = motion.ref_foot_contact.any(-1).cpu().numpy()
+            heights = np.where(supported, 0., clearance_cm / 100 + 1)
+        else:
+            heights = clip_foot_heights(motion, 0, motion.num_frames, model, joint_indices, foot_bodies)
         result = check_start_coverage(heights, clearance_cm / 100, gap_limit)
         motions.append(dict(motion=Path(path).name, source_path=str(Path(path).resolve()), **result))
     rejected = [motion["motion"] for motion in motions if motion["status"] == "rejected"]

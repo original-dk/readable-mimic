@@ -604,3 +604,18 @@ Critic 也读取该历史状态，以区分后续执行目标不同的状态。
 world model 与 critic。验证时应固定物理延迟分布、数据集和训练预算，
 比较“仅仿真延迟”和“仿真延迟加显式延迟状态”两种设置，
 检查多步预测误差、梯度稳定性、跟踪质量和达到目标成功率所需的训练时间。
+
+
+### 固定楼梯单动作 tracking
+
+```bash
+python -m readable_mimic.train --config config.stairs.json
+python -m readable_mimic.evaluate --config config.stairs.json --checkpoint runs/stairs_tracking/last.pt --output-dir videos/stairs_tracking
+```
+
+该配置使用 assets/acp_stairs/reference.npz 和 scene.xml 中的三个台阶。
+actor 保持原参考运动 command 与 proprioception，world model / critic 增加场景位置和航向特征。
+仅训练侧的世界模型和 critic 输入变化，需要从头训练。
+reset 水平平移为 0，roll/pitch 扰动为 0，yaw 为 ±0.02 rad（约 ±1.15°），
+根高度为 ±0.005 m，关节初始角噪声为 ±0.02 rad。
+合法起点使用处理后 motion 的参考脚接触标签。成功上楼还需在训练后进行物理评估。

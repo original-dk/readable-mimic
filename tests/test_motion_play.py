@@ -68,3 +68,20 @@ def test_kinematic_play_quaternion_and_exit(tmp_path, monkeypatch, exit_mode):
         np.testing.assert_allclose(snapshots[0][1], [[0, -1, 0], [1, 0, 0], [0, 0, 1]], atol=1e-14)
         np.testing.assert_allclose(snapshots[1][1], np.diag([-1, -1, 1]), atol=1e-14)
         np.testing.assert_allclose(snapshots[1][0][7:], 0.01)
+
+
+def test_acp_scene_and_processed_motion():
+    import mujoco
+    root = Path(__file__).parents[1]
+    module = runpy.run_path(str(root / "tools/play_motion.py"))
+    qpos, fps = module["load_motion"](root / "assets/acp_stairs/reference.npz")
+    assert qpos.shape == (436, 36)
+    assert fps == 50
+    model = mujoco.MjModel.from_xml_path(str(root / "assets/acp_stairs/scene.xml"))
+    assert model.nq == 36
+    for i in range(3):
+        geom = model.geom(f"step_{i}").id
+        assert model.geom_pos[geom, 2] + model.geom_size[geom, 2] == pytest.approx((i + 1) * .135)
+    with np.load(root / "assets/acp_stairs/reference.npz", allow_pickle=False) as archive:
+        np.testing.assert_allclose(qpos, archive["qpos"])
+    module["play"](root / "assets/acp_stairs/reference.npz", root / "assets/acp_stairs/scene.xml", headless=True)

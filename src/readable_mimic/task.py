@@ -26,7 +26,8 @@ class RewardConfig:
 
 
 class TrackingTask:
-    def __init__(self, kinematics, motion, config):
+    def __init__(self, kinematics, motion, config, terrain_boxes=()):
+        self.terrain_boxes = terrain_boxes
         self.kinematics = kinematics
         self.motion = motion
         self.config = config
@@ -160,6 +161,9 @@ class TrackingTask:
                 body_pos_w[..., self.feet, 2],
                 ref_body_state[0][..., self.feet, 2],
             )
+            if self.terrain_boxes:
+                from .terrain import height_at
+                foot_height = foot_height - height_at(body_pos_w[..., self.feet, :2], self.terrain_boxes)
             foot_contact_probability = torch.sigmoid((CONTACT_Z - foot_height) / 0.005)
             ref_foot_contact_labels = getattr(motion, "ref_foot_contact", None)
             ref_foot_contact = (

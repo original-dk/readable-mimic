@@ -23,6 +23,7 @@ class ReferenceMotion:
         device: str,
         load_motion: Callable[[str], MotionArrays],
     ):
+        self.files = tuple(files)
         self.device = device
         self.names = [
             os.path.splitext(os.path.basename(motion_frame_index))[0] for motion_frame_index in files
@@ -38,7 +39,7 @@ class ReferenceMotion:
                 raise ValueError(f"Invalid reference clip: {path}")
             source_frame_count = base_pos_w.shape[0]
             clip_duration = (source_frame_count - 1) / source_frame_rate
-            num_frames = int(np.floor(clip_duration / CONTROL_DT)) + 1
+            num_frames = int(np.floor(clip_duration / CONTROL_DT + 1e-8)) + 1
             sample_times = torch.arange(num_frames, dtype=torch.float32) * CONTROL_DT * source_frame_rate
             previous_frame_indices = torch.clamp(sample_times.floor().long(), max=source_frame_count - 2)
             interpolation_weight = (sample_times - previous_frame_indices.float()).clamp(0, 1)

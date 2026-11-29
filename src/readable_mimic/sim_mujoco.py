@@ -26,12 +26,16 @@ class MujocoSim:
             nconmax=settings.pop("nconmax"),
             mujoco=MujocoCfg(timestep=PHYSICS_DT, **settings),
         )
+        from .terrain import terrain_entity_config
+        entities = {"robot": robot.robot_cfg()}
+        if robot.terrain_boxes:
+            entities["stairs"] = terrain_entity_config(robot.terrain_boxes)
         self.scene = Scene(
             SceneCfg(
                 num_envs=num_envs,
                 env_spacing=0.0,
                 terrain=TerrainEntityCfg(terrain_type="plane"),
-                entities={"robot": robot.robot_cfg()},
+                entities=entities,
             ),
             device=device,
         )
@@ -45,6 +49,7 @@ class MujocoSim:
         assert list(self.robot.joint_names) == list(robot.joint_names)
         self.robot_description = robot
         self.device = device
+        self.terrain_geom_ids = self.scene["stairs"].indexing.geom_ids if robot.terrain_boxes else None
 
     def state(self):
         indices = self.robot.indexing
@@ -103,6 +108,11 @@ class MujocoSim:
             ground_friction if ground_friction is not None else
             (robot.domain_randomization.friction_range[0] if randomize else 1.0)
         )
+        if self.robot_description.terrain_boxes:
+            physics.model.geom_friction[:, self.terrain_geom_ids, 0] = (
+                ground_friction if ground_friction is not None else
+                (robot.domain_randomization.friction_range[0] if randomize else 1.0)
+            )
         physics.model.geom_friction[:, self.robot.indexing.geom_ids, 0] = xi[:, :1]
         body_index = self.robot.indexing.body_ids[self.robot.find_bodies(robot.center_of_mass_body)[0][0]]
         physics.model.body_ipos[:, body_index] = (

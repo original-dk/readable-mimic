@@ -85,7 +85,11 @@ def build_reset_starts(motion, robot, config):
     tables, rejected = [], []
     leading_bins = 0
     for name, (start, end) in zip(motion.names, motion._clip_bounds):
-        heights = clip_foot_heights(motion, start, end + 1, model, joint_indices, config.reset_foot_bodies)
+        if robot.terrain_boxes:
+            supported = motion.ref_foot_contact[start:end + 1].any(-1).cpu().numpy()
+            heights = np.where(supported, 0.0, clearance + 1)
+        else:
+            heights = clip_foot_heights(motion, start, end + 1, model, joint_indices, config.reset_foot_bodies)
         coverage = check_start_coverage(heights, clearance, gap_limit)
         if coverage["status"] == "rejected":
             gaps = [(gap["start_frame"], gap["end_frame"]) for gap in coverage["excluded_ranges"]

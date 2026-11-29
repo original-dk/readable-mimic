@@ -22,7 +22,8 @@ def export_policy(checkpoint_path, config_path, output_path):
     config = load_config(config_path, restore_training_config=False)
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     actor_config = checkpoint["config"]
-    robot = get_robot(actor_config["robot"])
+    from readable_mimic.terrain import configure_scene
+    robot = configure_scene(get_robot(actor_config["robot"]), config)
     num_joints = robot.num_joints
     observation_dim = compute_observation_dim(num_joints)
     command_dim = compute_command_dim(num_joints, actor_config["goal_frames"])
@@ -89,6 +90,7 @@ def export_policy(checkpoint_path, config_path, output_path):
     metadata = {
         "format_version": 1,
         "robot": robot.name,
+        "terrain_boxes": list(robot.terrain_boxes),
         "actor_weights": "ema" if use_average else "actor",
         "mjcf_path": os.path.relpath(robot.mjcf_path, output.parent),
         "motion_file": motion_path.name,

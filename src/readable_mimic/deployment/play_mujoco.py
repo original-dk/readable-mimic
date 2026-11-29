@@ -22,9 +22,8 @@ def apply_dr(model, settings, dr):
     model.dof_armature[dof_ids] *= dr["armature_scale"]
     model.dof_damping[dof_ids] += dr["passive_damping_add"]
     model.dof_frictionloss[dof_ids] += dr["frictionloss_add"]
-    ground = model.geom("ground").id
     model.geom_friction[:, 0] = dr["friction"]
-    model.geom_friction[ground, 0] = dr["ground_friction"]
+    model.geom_friction[model.geom_bodyid == 0, 0] = dr["ground_friction"]
     offset = np.asarray(dr["center_of_mass_offset"])
     if np.any(offset):
         body = model.body(dr["center_of_mass_body"]).id
@@ -64,6 +63,11 @@ def create_model(settings, model_path):
         friction=[settings["friction"], 0.005, 0.0001],
     )
     spec.worldbody.add_light(pos=[0, -3, 5], dir=[0, 0, -1])
+    for index, box in enumerate(settings.get("terrain_boxes", [])):
+        spec.worldbody.add_geom(
+            name=f"stair_{index}", type=mujoco.mjtGeom.mjGEOM_BOX,
+            pos=box[:3], size=box[3:], friction=[settings["friction"], .005, .0001],
+        )
     for index, name in enumerate(settings["joint_names"]):
         effort = settings["joint_effort_limit"][index]
         spec.joint(name).armature = settings["joint_armature"][index]

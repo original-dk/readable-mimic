@@ -17,6 +17,8 @@ class GenesisRenderer:
             show_viewer=False, profiling_options=gs.options.ProfilingOptions(show_FPS=False)
         )
         self.scene.add_entity(gs.morphs.Plane())
+        from .terrain import add_genesis_boxes
+        add_genesis_boxes(self.scene, robot.terrain_boxes)
         self.robot = self.scene.add_entity(gs.morphs.MJCF(file=robot.mjcf_path, align=False, collision=False))
         self.ghost = self.scene.add_entity(
             gs.morphs.MJCF(file=robot.mjcf_path, align=False, collision=False),

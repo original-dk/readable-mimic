@@ -50,6 +50,7 @@ class RobotSpec:
     joint_damping: dict[str, float] = field(default_factory=dict)
     joint_effort_limit: dict[str, float] = field(default_factory=dict)
     joint_armature: dict[str, float] = field(default_factory=dict)
+    terrain_boxes: tuple[tuple[float, ...], ...] = ()
     action_delay_steps: int = 0
     "Optional fixed training delay in physical steps, superseded by a nonzero random delay range."
 
