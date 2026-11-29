@@ -30,13 +30,24 @@ def test_stairs_reference_reset_and_actor_interface(stairs_trainer):
     assert trainer.motion.names == ["reference"]
     assert trainer.observation_dim == 93
     assert trainer.world_model.scene_conditioned
-    indices, counts = trainer.motion.reset_starts
-    columns = torch.arange(indices.shape[1])[None] < counts[:, None]
-    assert trainer.motion.ref_foot_contact[indices[columns]].any(-1).all()
+    assert not hasattr(trainer.motion, "reset_starts")
+    assert trainer.motion.ref_foot_contact.shape == (436, 2)
     xy = torch.tensor([[0., 0.], [1.5, 0.], [1.9, 0.], [2.5, 0.], [2.5, 1.]])
     torch.testing.assert_close(height_at(xy, trainer.robot.terrain_boxes), torch.tensor([0., .135, .27, .405, 0.]))
     state = trainer.motion.ref_state(torch.tensor([0, 340]))
     assert scene_pose(state).shape == (2, 4)
+
+
+def test_reset_sampling_ignores_contact_labels(stairs_trainer):
+    from readable_mimic.env import TrackingEnv
+    env = TrackingEnv.__new__(TrackingEnv)
+    env.motion = stairs_trainer.motion
+    env.device = "cpu"
+    env.reset_sampler = None
+    torch.manual_seed(7)
+    frames = env.sample_motion_frames(20000)
+    assert frames.unique().numel() == env.motion.num_frames - 1
+    assert (~env.motion.ref_foot_contact[frames].any(-1)).any()
 
 
 def test_real_genesis_stairs_collection_and_learning(stairs_trainer):

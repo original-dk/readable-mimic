@@ -63,7 +63,6 @@ def tiny_trainer(tmp_path, monkeypatch):
     config.domain_randomization["action_delay_max_ms"] = 0.0
     config.grad_optimization = {}
     config.device = "cpu"
-    config.ground_supported_reset = False
     config.num_envs = 4
     config.motion_dir = str(tmp_path)
     config.hist = 3

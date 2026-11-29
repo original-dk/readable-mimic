@@ -91,12 +91,10 @@ class TrackingEnv:
         if self.reset_sampler is not None:
             return self.reset_sampler.sample(num_samples)
         bin_indices = torch.randint(self.motion.num_bins, (num_samples,), device=self.device)
-        if self.motion.reset_starts is not None:
-            starts, counts = self.motion.reset_starts
-            offsets = (torch.rand(num_samples, device=self.device) * counts[bin_indices]).long()
-            return starts[bin_indices, offsets]
-        start_frames = self.motion.bin_start[bin_indices]
-        end_frames = torch.minimum(start_frames + BIN_FRAMES, self.motion.clip_end[self.motion.bin_clip[bin_indices]])
+        clip_end = self.motion.clip_end[self.motion.bin_clip[bin_indices]]
+        # A start still needs a following reference frame, even in a terminal-only bin.
+        start_frames = torch.minimum(self.motion.bin_start[bin_indices], clip_end - 1)
+        end_frames = torch.minimum(start_frames + BIN_FRAMES, clip_end)
         return (
             start_frames + (torch.rand(num_samples, device=self.device) * (end_frames - start_frames)).long()
         )

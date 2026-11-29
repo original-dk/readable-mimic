@@ -116,17 +116,9 @@ class ModelRankedReset(nn.Module):
         self.motion = motion
         self.config = config
         end = motion.clip_end[motion.bin_clip] - config.reset_tail
-        if motion.reset_starts is None:
-            counts = (torch.minimum(motion.bin_start + BIN_FRAMES - 1, end)
-                      - motion.bin_start + 1).clamp_min(0)
-            starts = motion.bin_start
-        else:
-            starts, original_counts = motion.reset_starts
-            columns = torch.arange(starts.shape[1], device=starts.device)[None]
-            allowed = (columns < original_counts[:, None]) & (starts <= end[:, None])
-            counts = allowed.sum(-1)
-            # Preserve only legal starts; padded entries sort after every legal frame.
-            starts = torch.where(allowed, starts, torch.iinfo(starts.dtype).max).sort(-1).values
+        counts = (torch.minimum(motion.bin_start + BIN_FRAMES - 1, end)
+                  - motion.bin_start + 1).clamp_min(0)
+        starts = motion.bin_start
         valid = (counts > 0).nonzero().flatten()
         if not len(valid):
             raise ValueError("No legal model-ranked reset starts before the clip tail")
@@ -138,9 +130,7 @@ class ModelRankedReset(nn.Module):
         self.register_buffer("last_rank", torch.tensor(-1, device=valid.device, dtype=torch.long))
 
     def ranking_frames(self):
-        if self.starts.ndim == 1:
-            return self.starts[self.valid_bins]
-        return self.starts[self.valid_bins, 0]
+        return self.starts[self.valid_bins]
 
     @torch.no_grad()
     def sample(self, count):
@@ -158,9 +148,7 @@ class ModelRankedReset(nn.Module):
             selected = torch.where(choice >= 0.9, past_draw, selected)
         bins = self.valid_bins[selected]
         offsets = (torch.rand(count, device=device) * self.counts[bins]).long()
-        if self.starts.ndim == 1:
-            return self.starts[bins] + offsets
-        return self.starts[bins, offsets]
+        return self.starts[bins] + offsets
 
     @torch.no_grad()
     def refresh(self, score, iteration):

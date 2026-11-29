@@ -17,13 +17,10 @@ class FailureReset:
         self.recent_attempts = torch.zeros_like(self.attempts)
         self.recent_failures = torch.zeros_like(self.attempts)
         self.weight_cdf = torch.zeros_like(self.attempts)
-        # A supported start about half a second before the target, within this clip.
-        legal = motion.reset_starts[0].flatten().unique(sorted=True)
+        # Start about half a second before the target, within this clip.
         clip_start = motion.clip_start[motion.bin_clip]
         lead = round(0.5 / CONTROL_DT)
-        before = (torch.searchsorted(legal, self.bin_start - lead, right=True) - 1).clamp_min(0)
-        first_in_clip = torch.searchsorted(legal, clip_start)
-        self.start_frame = legal[torch.maximum(before, first_in_clip)]
+        self.start_frame = torch.maximum(self.bin_start - lead, clip_start)
         # Termination tests the next frame. A reset on the target's first
         # evaluable frame would skip it, so require a strictly earlier start.
         first_tested_frame = torch.maximum(self.bin_start, clip_start + 1)

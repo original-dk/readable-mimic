@@ -12,7 +12,7 @@ import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from readable_mimic.motion_starts import foot_heights
+from readable_mimic.retargeting.foot_geometry import foot_heights
 from readable_mimic.robot import get_robot
 from readable_mimic.retargeting.smoothing import smooth_values, smoothing_model
 

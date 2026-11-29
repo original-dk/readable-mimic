@@ -47,30 +47,23 @@ def test_start_importance_matches_candidate_distribution():
     assert sampler.seen[:2].all()
 
 
-def reset_motion(ground_supported=False):
-    motion = SimpleNamespace(
+def reset_motion():
+    return SimpleNamespace(
         bin_start=torch.arange(0, 400, 50), bin_clip=torch.arange(8) // 4,
-        clip_end=torch.tensor([199, 399]), reset_starts=None,
+        clip_end=torch.tensor([199, 399]),
     )
-    if ground_supported:
-        starts = motion.bin_start[:, None] + torch.tensor([3, 12, 48])[None]
-        motion.reset_starts = (starts, torch.full((8,), 3))
-    return motion
 
 
-@pytest.mark.parametrize("ground_supported", [False, True])
-def test_model_ranked_resets_preserve_legal_starts_and_state(ground_supported):
+def test_model_ranked_resets_preserve_frame_bounds_and_state():
     config = GradientOptimizationConfig(model_resets=True, hard_fraction=0.25, rank_batch=2)
-    sampler = ModelRankedReset(reset_motion(ground_supported), config)
+    sampler = ModelRankedReset(reset_motion(), config)
     frames = sampler.sample(1000)
     assert ((frames % 200) <= 149).all()
-    if ground_supported:
-        assert torch.isin(frames % 50, torch.tensor([3, 12, 48])).all()
     sampler.refresh(lambda frame, horizon: -frame.float(), 2000)
     first_hard = sampler.hard.clone()
     sampler.refresh(lambda frame, horizon: frame.float(), 4000)
     assert sampler.past[first_hard].all()
-    restored = ModelRankedReset(reset_motion(ground_supported), config)
+    restored = ModelRankedReset(reset_motion(), config)
     restored.load_state_dict(sampler.state_dict())
     torch.testing.assert_close(restored.hard, sampler.hard)
     torch.testing.assert_close(restored.past, sampler.past)
@@ -189,7 +182,7 @@ def test_model_ranked_reset_mixture_and_short_clip_guard():
     assert first == pytest.approx(uniform + 0.4, abs=0.01)
     assert second == pytest.approx(uniform + 0.1, abs=0.01)
     short = SimpleNamespace(bin_start=torch.tensor([0]), bin_clip=torch.tensor([0]),
-                            clip_end=torch.tensor([10]), reset_starts=None)
+                            clip_end=torch.tensor([10]))
     with pytest.raises(ValueError, match="No legal"):
         ModelRankedReset(short, config)
 

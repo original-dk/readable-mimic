@@ -17,7 +17,7 @@ from scipy.ndimage import median_filter
 from scipy.spatial import ConvexHull
 from scipy.spatial.transform import Rotation
 from readable_mimic.robot import get_robot
-from readable_mimic.motion_starts import foot_heights
+from readable_mimic.retargeting.foot_geometry import foot_heights
 from readable_mimic.g1.g1_constants import motor_of
 
 
