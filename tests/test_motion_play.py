@@ -85,3 +85,52 @@ def test_acp_scene_and_processed_motion():
     with np.load(root / "assets/acp_stairs/reference.npz", allow_pickle=False) as archive:
         np.testing.assert_allclose(qpos, archive["qpos"])
     module["play"](root / "assets/acp_stairs/reference.npz", root / "assets/acp_stairs/scene.xml", headless=True)
+
+
+@pytest.mark.parametrize("full_qpos", [False, True])
+def test_php_joint_names_and_root_conventions(tmp_path, full_qpos):
+    from readable_mimic.robot import get_robot
+    module = runpy.run_path(str(Path(__file__).parents[1] / "tools/play_motion.py"))
+    names = list(get_robot("g1").joint_names)
+    order = np.arange(29)[::-1]
+    q = np.arange(58).reshape(2, 29) * .01
+    root = np.array([[1, 2, .8, 1, 0, 0, 0], [2, 3, .9, 0, 0, 0, 1]])
+    joint_pos = np.c_[root, q[:, order]] if full_qpos else q[:, order]
+    path = tmp_path / "test_motion.npz"
+    np.savez(path, fps=np.array([50]), joint_pos=joint_pos, joint_names=np.array(names)[order],
+             body_names=np.array(["pelvis"]), body_pos_w=root[:, None, :3], body_quat_w=root[:, None, 3:7])
+    actual, fps = module["load_motion"](path)
+    np.testing.assert_allclose(actual, np.c_[root, q])
+    assert fps == 50
+
+
+def test_php_terrain_uses_one_shared_variant_and_full_sizes(tmp_path):
+    module = runpy.run_path(str(Path(__file__).parents[1] / "tools/play_motion.py"))
+    boxes = np.zeros((2, 3, 10))
+    boxes[..., 3] = 1
+    boxes[..., 7:] = [1., 2., .5]
+    boxes[0, :, 0] = [1, 2, 3]
+    boxes[1, :, 0] = [4, 5, 6]
+    path = tmp_path / "terrain.npy"
+    np.save(path, boxes)
+    chosen = module["load_terrain"](path, 1)
+    np.testing.assert_allclose(chosen[:, 0], [2, 5])
+    np.testing.assert_allclose(chosen[:, 7:], [[1, 2, .5]] * 2)
+    with pytest.raises(ValueError):
+        module["load_terrain"](path, 3)
+    np.save(path, np.empty(0))
+    assert module["load_terrain"](path).shape == (0, 10)
+
+
+def test_php_unpack_rejects_escaping_archive_paths(tmp_path):
+    import tarfile
+    import io
+    module = runpy.run_path(str(Path(__file__).parents[1] / "tools/unpack_php_parkour.py"))
+    archive = tmp_path / "bad.tar.gz"
+    with tarfile.open(archive, "w:gz") as bundle:
+        entry = tarfile.TarInfo("../escape.npz")
+        entry.size = 1
+        bundle.addfile(entry, io.BytesIO(b"x"))
+    with pytest.raises(ValueError, match="Unsafe"):
+        module["unpack"](archive, tmp_path / "out")
+    assert not (tmp_path / "escape.npz").exists()

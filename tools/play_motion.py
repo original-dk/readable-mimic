@@ -1,6 +1,7 @@
-"""Kinematic playback of G1 CSV (xyzw, 30 Hz) or processed NPZ (qpos wxyz, metadata fps)."""
+"""Kinematic G1 CSV/NPZ playback, including PHP motion/rotated-terrain pairs."""
 
 import argparse
+import os
 from pathlib import Path
 import time
 
@@ -10,17 +11,31 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def filesystem_path(path):
+    """Generated PHP locomotion filenames can exceed Windows' legacy path limit."""
+    path = Path(path)
+    if os.name == "nt" and not str(path).startswith("\\\\?\\"):
+        path = Path("\\\\?\\" + str(path.resolve()))
+    return path
+
+
 def load_motion(motion_path, fps=None):
-    path = Path(motion_path)
+    path = filesystem_path(motion_path)
     if path.suffix.lower() == ".npz":
         import json
         with np.load(path, allow_pickle=False) as archive:
-            qpos = archive["qpos"].copy()
             metadata = json.loads(str(archive["metadata"])) if "metadata" in archive else {}
-        if fps is None:
-            if "fps" not in metadata:
-                raise ValueError("NPZ requires metadata.fps or an explicit --fps")
-            fps = metadata["fps"]
+            if "qpos" in archive:
+                qpos = archive["qpos"].copy()
+            elif "joint_pos" in archive:
+                qpos = load_php_qpos(archive)
+            else:
+                raise ValueError("NPZ requires qpos or PHP joint_pos data")
+            if fps is None:
+                rate = np.asarray(metadata["fps"] if "fps" in metadata else archive["fps"] if "fps" in archive else [])
+                if rate.size != 1:
+                    raise ValueError("NPZ requires one metadata.fps/fps value or an explicit --fps")
+                fps = float(rate.item())
     else:
         motion = np.loadtxt(path, delimiter=",", ndmin=2)
         qpos = motion.copy()
@@ -35,7 +50,53 @@ def load_motion(motion_path, fps=None):
     return qpos, float(fps)
 
 
-def play(motion_path, mjcf_path, fps=None, loop=False, headless=False, lidar=False, lidar_settings=None, snapshot=None, snapshot_frame=160):
+def load_php_qpos(archive):
+    """Prepared bundles can store full MuJoCo qpos in joint_pos; other PHP exports store 29 joints."""
+    from readable_mimic.robot import get_robot
+    target_names = get_robot("g1").joint_names
+    if "joint_names" not in archive:
+        raise ValueError("PHP joint_pos requires joint_names to determine joint order")
+    names = archive["joint_names"].tolist()
+    if len(names) != len(set(names)) or set(names) != set(target_names):
+        raise ValueError("PHP motion joint_names do not match G1 29-DoF joints")
+    order = [names.index(name) for name in target_names]
+    joints = archive["joint_pos"]
+    if joints.ndim != 2:
+        raise ValueError("PHP joint_pos must be a 2D array")
+    if joints.shape[1] == 36:
+        qpos = joints.copy()
+        qpos[:, 7:] = joints[:, 7:][:, order]
+        return qpos
+    if joints.shape[1] != 29:
+        raise ValueError("PHP joint_pos must contain 29 joints or 36 qpos values")
+    bodies = archive["body_names"].tolist() if "body_names" in archive else None
+    if bodies is None or "pelvis" not in bodies:
+        raise ValueError("29-column PHP data requires body_names including pelvis")
+    root = bodies.index("pelvis")
+    return np.concatenate((archive["body_pos_w"][:, root], archive["body_quat_w"][:, root], joints[:, order]), -1)
+
+
+def load_terrain(path, variant=0):
+    boxes = np.load(filesystem_path(path), allow_pickle=False)
+    if variant < 0:
+        raise ValueError("terrain variant must be nonnegative")
+    if boxes.size == 0:
+        variants = boxes.shape[1] if boxes.ndim == 3 else 1
+        if variant >= variants:
+            raise ValueError(f"Invalid terrain variant {variant} for {boxes.shape}")
+        return np.empty((0, 10))
+    if boxes.ndim != 3 or boxes.shape[-1] != 10 or variant >= boxes.shape[1]:
+        raise ValueError(f"Expected terrain (boxes, variants, 10); invalid variant {variant} for {boxes.shape}")
+    boxes = boxes[:, variant].copy()
+    norms = np.linalg.norm(boxes[:, 3:7], axis=-1, keepdims=True)
+    if not np.isfinite(boxes).all() or (boxes[:, 7:] <= 0).any() or (norms < 1e-8).any():
+        raise ValueError("Invalid terrain position, quaternion or full box dimensions")
+    boxes[:, 3:7] /= norms
+    return boxes
+
+
+def play(motion_path, mjcf_path, fps=None, loop=False, headless=False, lidar=False, lidar_settings=None, snapshot=None, snapshot_frame=160, terrain_path=None, terrain_variant=0):
+    motion_path = filesystem_path(motion_path)
     qpos, fps = load_motion(motion_path, fps)
     quaternion_norm = np.linalg.norm(qpos[:, 3:7], axis=1, keepdims=True)
     if np.any(quaternion_norm < 1e-8):
@@ -43,6 +104,17 @@ def play(motion_path, mjcf_path, fps=None, loop=False, headless=False, lidar=Fal
     qpos[:, 3:7] /= quaternion_norm
 
     spec = mujoco.MjSpec.from_file(str(mjcf_path))
+    if terrain_path is None and str(motion_path).endswith("_motion.npz"):
+        paired = Path(str(motion_path)[:-len("_motion.npz")] + "_terrain.npy")
+        if paired.exists():
+            terrain_path = paired
+    if terrain_path is not None:
+        boxes = load_terrain(terrain_path, terrain_variant)
+        for i, box in enumerate(boxes):
+            spec.worldbody.add_geom(name=f"php_box_{i}", type=mujoco.mjtGeom.mjGEOM_BOX,
+                                    pos=box[:3], quat=box[3:7], size=box[7:] / 2,
+                                    rgba=[.45, .55, .62, 1], friction=[1, .005, .0001])
+        print(f"Terrain: {terrain_path}, shared variant={terrain_variant}, boxes={len(boxes)}", flush=True)
     has_ground = any(geom.type == mujoco.mjtGeom.mjGEOM_PLANE for geom in spec.geoms)
     if not has_ground:
         spec.add_texture(
@@ -58,7 +130,9 @@ def play(motion_path, mjcf_path, fps=None, loop=False, headless=False, lidar=Fal
         ground_material.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = "ground_checker"
         spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_PLANE, size=[0, 0, 0.1], material="ground_material")
     if not len(spec.lights):
-        spec.worldbody.add_light(pos=[0, -3, 5], dir=[0, 0, -1])
+        spec.worldbody.add_light(pos=[0, -3, 5], dir=[0, 0, -1],
+                                 type=mujoco.mjtLightType.mjLIGHT_DIRECTIONAL,
+                                 ambient=[.25, .25, .25], diffuse=[.9, .9, .9])
     model = spec.compile()
     if model.nq != 36 or model.jnt_type[0] != mujoco.mjtJoint.mjJNT_FREE:
         raise ValueError("Expected the project's floating-base G1 29-DoF MJCF in CSV joint order")
@@ -134,9 +208,11 @@ def main():
     parser.add_argument("--lidar-rays", type=int, default=20000, help="Measurement rays per scan; display is subsampled")
     parser.add_argument("--snapshot", type=Path, help="Save one offscreen preview PNG")
     parser.add_argument("--snapshot-frame", type=int, default=160)
+    parser.add_argument("--terrain-file", type=Path, help="PHP terrain NPY; defaults to the paired *_terrain.npy")
+    parser.add_argument("--terrain-variant", type=int, default=0, help="Shared terrain-scene variant index for all boxes")
     args = parser.parse_args()
     try:
-        play(args.motion, args.mjcf, args.fps, args.loop, args.headless, args.lidar, {"rays": args.lidar_rays}, args.snapshot, args.snapshot_frame)
+        play(args.motion, args.mjcf, args.fps, args.loop, args.headless, args.lidar, {"rays": args.lidar_rays}, args.snapshot, args.snapshot_frame, args.terrain_file, args.terrain_variant)
     except KeyboardInterrupt:
         print("\nPlayback interrupted.", flush=True)
 

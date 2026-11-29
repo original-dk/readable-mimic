@@ -708,3 +708,177 @@ LiDAR 评估很早失败时，可加入 `--scan-diagnostics`。它在第一帧�
 `diagnostic_only_oracle_fill_delta_vs_geometry_l2` 仅用于离线归因：将未知格替换为几何值后比较动作，
 该对照动作从不送入物理控制，不是 LiDAR 模式的输入补齐或回退。
 如果原动作差异大、该对照差异接近零，说明缺失格编码比已知区域测量误差更值得优先排查。
+
+
+### PHP Parkour 原始动作/地形播放
+
+已下载的压缩包位于 data/php_parkour。先解压目标 bundle，再直接播放原始 motion NPZ：
+```bash
+python tools/unpack_php_parkour.py --bundle low-step
+python tools/play_motion.py --motion data/php_parkour/low-step/forward_walk0.5s_step0.5s_motion.npz --loop
+```
+播放器自动加载同名 *_terrain.npy，默认使用所有 box 的同一个变体 0。
+`--terrain-variant 1` 可选择另一组完整地形；`--terrain-file path.npy` 可显式指定。
+盒子按原位置、wxyz 四元数和完整尺寸绘制，不丢弃旋转或把不同变体混在一起。
+支持准备好的 joint_pos[36] 格式，也支持有 joint_names/body_names 的 joint_pos[29] 格式，按名称映射到本项目 G1 顺序。
+PHP fps 来自文件，本批 low-step 数据为 50 Hz。原始压缩包和动作数值不修改。
+
+bundle 可选 locomotion、low-step、high-step、low-climb-76、high-climb-76；--bundle all 可解压全部动作包。
+motion-matching 的 database *.bin 是另一种数据库格式，不通过此播放器加载。
+上游格式说明：https://github.com/amazon-far/php_parkour/blob/main/motion_matching/README.md
+
+当前完成的是运动学播放。接入本项目训练还需处理每条动作的配套场景、旋转地形查询与接触标注，
+不能仅将 config.stairs.json 的 motion_dir 替换为 PHP 目录。
+现有虚拟 LiDAR 后端只支持轴对齐地形，PHP 旋转地形播放暂不使用 --lidar。
+
+### PHP Parkour 离线轨迹修复
+
+#### Linux 服务器准备
+
+以下命令均在项目根目录执行。修复使用 CPU 上的 MuJoCo 和 SciPy，不需要启动 Genesis、CUDA 或图形界面。
+服务器需要完整项目（包含 `src/readable_mimic`、`tools/refine_php_motions.py`、
+`tools/play_motion.py` 和 `tools/unpack_php_parkour.py`），不能只复制修复脚本。
+另外准备完整的 `data/g1_description` 机器人 XML/网格，以及 `data/php_parkour` 下的五个原始动作压缩包：
+
+```text
+php-motions-locomotion-v1.tar.gz
+php-motions-low-step-v1.tar.gz
+php-motions-high-step-v1.tar.gz
+php-motions-low-climb-76-v1.tar.gz
+php-motions-high-climb-76-v1.tar.gz
+```
+
+`data/` 不随 Git 提交，需要单独同步。若已经解压了全部 motion/terrain 配对文件，可以跳过解压步骤。
+为离线工具单独建立环境，避免 `uv` 切换 extras 时影响正在训练的 `.venv-genesis`：
+
+```bash
+cd ~/readable-mimic
+export UV_PROJECT_ENVIRONMENT=.venv-retarget
+uv sync --extra retarget
+uv run --extra retarget python tools/unpack_php_parkour.py --bundle all
+```
+
+后续命令在同一个终端执行；新开终端后需要重新执行 `export UV_PROJECT_ENVIRONMENT=.venv-retarget`。
+这里的计算不会使用 GPU，但安装环境时仍会按项目锁定配置安装 PyTorch 及其依赖。
+
+#### 先试一条，再处理整批
+
+```bash
+uv run --extra retarget python tools/refine_php_motions.py \
+  --filter low-step/forward_walk0.5s_step0.5s --limit 1 --workers 1
+```
+
+确认有输出后，依次运行整批修复和两轮重试。默认读取 `data/php_parkour`，默认输出到
+`data/php_parkour_refined`；下面显式写出输出目录，便于替换：
+
+```bash
+uv run --extra retarget python tools/refine_php_motions.py --output data/php_parkour_refined --workers 8
+uv run --extra retarget python tools/refine_php_motions.py --output data/php_parkour_refined --iterations 48 --workers 8
+uv run --extra retarget python tools/refine_php_motions.py --output data/php_parkour_refined --iterations 48 --clear-weight 10000 --workers 8
+```
+
+`--workers` 是 CPU 进程数，不是环境数或 GPU 数。可从 4 或 8 开始，按服务器 CPU/内存调整；
+在服务器并行训练时可以调小。两轮重试跳过已通过的轨迹，仅处理未通过且需要新参数/更多迭代的轨迹，
+并保留质量更好的结果。原 motion 和 terrain 文件不覆盖。
+
+#### 独立检查与报告
+
+整批完成后，可独立检查 MuJoCo 实际生成的碰撞接触，交叉验证距离查询的结果：
+```bash
+uv run --extra retarget python tools/refine_php_motions.py --output data/php_parkour_refined --audit-only --workers 8
+uv run --extra retarget python tools/refine_php_motions.py --output data/php_parkour_refined --summarize-only --workers 4
+```
+该检查仍是逐帧几何检查，不运行控制器或动力学 rollout；结果写入 `physics_collision_audit`，
+并进一步收紧 `accepted_geometry` 与各变体的 `geometry_clear_5mm`。
+最后的汇总命令还会写入逐项 `quality_checks`。重试若改写了轨迹，需要在重试完成后重新运行碰撞检查。
+
+查看完成数量、通过数量和需复查名单：
+
+```bash
+uv run --extra retarget python - <<'PY'
+import json
+from pathlib import Path
+report = json.loads(Path("data/php_parkour_refined/refinement_report.json").read_text())
+for key in ("total", "expected", "complete", "accepted_geometry", "physics_audited", "geometry_clear_pairs_5mm"):
+    print(f"{key}: {report[key]}")
+print("Needs review:")
+for motion in report["needs_review"]:
+    print(motion)
+PY
+```
+
+本批数据完整处理时 `total=expected=296`、`complete=true`；碰撞检查全部完成时 `physics_audited=296`。
+命令成功退出不表示所有 motion 都通过几何阈值，仍要检查 `accepted_geometry` 和 `needs_review`。
+
+#### 断开 SSH 后继续运行
+
+也可以在完成环境准备和解压后，将整套流程放到一个后台任务里顺序执行。
+不要同时启动多个修复任务写同一个输出目录；以下流程遇到执行错误会停止：
+
+```bash
+mkdir -p outputs
+nohup bash -c '
+set -e
+export UV_PROJECT_ENVIRONMENT=.venv-retarget
+uv run --extra retarget python tools/refine_php_motions.py --workers 8
+uv run --extra retarget python tools/refine_php_motions.py --iterations 48 --workers 8
+uv run --extra retarget python tools/refine_php_motions.py --iterations 48 --clear-weight 10000 --workers 8
+uv run --extra retarget python tools/refine_php_motions.py --audit-only --workers 8
+uv run --extra retarget python tools/refine_php_motions.py --summarize-only --workers 4
+' > outputs/php_refine.log 2>&1 < /dev/null &
+echo "PID: $!"
+```
+
+用 `tail -f outputs/php_refine.log` 查看进度。中断后重新运行同一流程，工具会复用已经保存的逐 motion 结果。
+每条轨迹完成后保存结果，不会恢复中断时尚未完成的单条 IK 迭代。
+
+#### 参数与输出约定
+
+| 参数 | 默认值 | 用途 |
+|---|---|---|
+| `--input` | `data/php_parkour` | 已解压的原始 motion 根目录，递归查找 `*_motion.npz` |
+| `--output` | `data/php_parkour_refined` | 修复数据及报告目录；不能与输入目录相同或相互嵌套 |
+| `--workers` | 4 | CPU 并行进程数 |
+| `--iterations` | 12 | 整段 IK 优化迭代次数 |
+| `--clear-weight` | 1000 | 穿透惩罚权重 |
+| `--variant` | 0 | 优化所使用的完整地形变体编号 |
+| `--filter` | 空 | 按相对路径子串筛选，例如 `low-climb-76/` |
+| `--limit` | 不限制 | 本次最多处理的 motion 数量 |
+| `--audit-only` | 关闭 | 对已有输出运行独立碰撞检查，不重新优化 |
+| `--summarize-only` | 关闭 | 从已有逐 motion 报告重建汇总，不重新优化；与 audit-only 互斥 |
+
+自定义输入位置时，例如 `--input /mnt/datasets/php_parkour --output /mnt/datasets/php_parkour_refined`，
+后续重试、检查和汇总也需传入同样的两个目录。
+改变机器人、原始 motion、地形或优化变体时，应使用新的输出目录；旧结果的身份校验会阻止混用。
+
+输出仍是分开的配对文件：`*_motion.npz` 保存轨迹，`*_terrain.npy` 保存地形，
+`*_refinement.json` 保存该条轨迹的修复/检查结果。总报告为 `refinement_report.json`。
+有图形界面的本地电脑可以播放修复结果；无桌面的服务器可以只验证读取和逐帧播放路径：
+
+```bash
+uv run --extra retarget python tools/play_motion.py --motion data/php_parkour_refined/low-step/forward_walk0.5s_step0.5s_motion.npz --headless
+```
+
+本地交互播放将 `--headless` 换为 `--loop`。`--terrain-variant 1` 可检查另一套配对地形。
+
+#### 修复方法与适用范围
+
+思路参考 [Acp_supermimic_vibed 的 refine_motion.py](https://github.com/bytepioneerX/Acp_supermimic_vibed/blob/main/supermimic/acp/refine_motion.py)。
+这里用本项目 G1 的真实碰撞几何和 MuJoCo 距离/雅可比，整段联合优化浮动基座与关节，
+平衡原身体位置、非穿透、推断出的原始支撑接触，以及修正量的一阶/二阶时间平滑。
+接触来自几何距离、身体速度和持续时间，不代表支撑力；腾空段不强行贴地。
+不增加对方的手部碰撞体，也不修改训练奖励、DR 或网络。
+
+默认对地形变体 0 修复（`--variant` 可选择其他变体），随后检查全部十个变体的穿透情况。
+输出保留原目录结构、joint_names 顺序及配套地形，重算身体位姿和关节/身体速度；原数据不覆盖。
+`refinement_report.json` 和逐 motion 的 `*_refinement.json` 记录修复前后误差、姿态改变量和各变体检查结果。
+`accepted_geometry` 要求所选变体穿透不超过 5 mm、原接触段距离误差 P95 不超过 15 mm、
+基座位置最大改动不超过 15 cm、关节最大改动不超过 0.6 rad。这只是几何检查，仍需播放和物理验证。
+其他变体的 `geometry_clear_5mm` 仅表示穿透检查通过，不等于接触、支撑或动力学全部合法。
+
+相同命令可以断点续跑；提高 `--iterations 48` 时跳过已通过的轨迹，只重试未通过的轨迹，保留质量更好的结果。
+`--clear-weight 10000` 可在重试时增加穿透惩罚；不会放宽关节限位或验收阈值。
+`--filter low-step/ --limit 1 --workers 1` 可先试一条。
+指定 filter/limit 时写 `refinement_subset_report.json`，不覆盖全量汇总。
+分组处理后可用 `--summarize-only` 从逐 motion 报告重建全量汇总，并验证已有碰撞检查的输出文件哈希。
+旧接触标注会删除；接入多地形训练前，需要为最终轨迹和对应变体重新生成接触标注，不能直接用当前固定楼梯的标签。
