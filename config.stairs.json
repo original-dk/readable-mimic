@@ -54,7 +54,7 @@
   "compile_actor": false,
   "allow_tf32": true,
   "motion_dir": "assets/acp_stairs",
-  "log_dir": "runs/stairs_lidar",
+  "log_dir": "runs/stairs_contact",
   "seed": 0,
   "resume": null,
   "amp": "none",
@@ -190,7 +190,13 @@
       180.0,
       30.0,
       0.0
-    ]
+    ],
+    "batch_size": 128
   },
-  "terrain_source": "lidar"
+  "terrain_source": "geometry",
+  "compile_actor_step": true,
+  "height_scan_noise": {
+    "uniform": 0.1,
+    "episode_bias": 0.05
+  }
 }

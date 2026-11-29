@@ -89,10 +89,14 @@ def create_model(settings, model_path):
     return model
 
 
-def play(model_path, motions="all", duration=30.0, seed=0, headless=False, mjcf_path=None, dr_path=None):
+def play(model_path, motions="all", duration=30.0, seed=0, headless=False, mjcf_path=None, dr_path=None, terrain_source=None):
     path = Path(model_path).resolve()
     print(f"Loading deployment bundle: {path}", flush=True)
     settings = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+    if terrain_source is not None:
+        if terrain_source not in ("geometry", "lidar") or settings.get("policy_command", "motion") != "contact":
+            raise ValueError("Terrain source override requires a contact policy and geometry/lidar")
+        settings["terrain_source"] = terrain_source
     print("Loading motion reference into memory...", flush=True)
     with np.load(path.parent / settings["motion_file"], allow_pickle=False) as archive:
         motion = {name: archive[name] for name in archive.files}
@@ -137,7 +141,7 @@ def play(model_path, motions="all", duration=30.0, seed=0, headless=False, mjcf_
     delay_steps = int(dr["action_delay_ms"] / 5)
     last_action = np.zeros(len(joint_qpos_indices), dtype=np.float32)
     lidar = None
-    if settings.get("policy_command", "motion") == "contact":
+    if settings.get("policy_command", "motion") == "contact" and settings.get("terrain_source", "lidar") == "lidar":
         from .lidar import NativeLidar
         lidar = NativeLidar(model, data, settings)
 
@@ -265,6 +269,7 @@ def play(model_path, motions="all", duration=30.0, seed=0, headless=False, mjcf_
                         time.sleep(remaining)
             wall_seconds = time.perf_counter() - playback_start
             summary = {
+                "terrain_source": settings.get("terrain_source", "none"),
                 "motion": name,
                 "policy_steps": steps,
                 "physics_steps": steps * settings["decimation"],
@@ -293,9 +298,10 @@ def main():
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--mjcf", help="Override the bundle MJCF path after moving assets")
     parser.add_argument("--dr", help="Fixed DR JSON, e.g. --dr dr.json")
+    parser.add_argument("--terrain-source", choices=("geometry", "lidar"))
     args = parser.parse_args()
     try:
-        play(args.model, args.motions, args.duration, args.seed, args.headless, args.mjcf, args.dr)
+        play(args.model, args.motions, args.duration, args.seed, args.headless, args.mjcf, args.dr, args.terrain_source)
     except KeyboardInterrupt:
         print("\nPlayback interrupted.", flush=True)
     else:

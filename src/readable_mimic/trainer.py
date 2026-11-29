@@ -78,7 +78,7 @@ class Trainer:
             use_last_action=self.robot.has_action_delay,
             scene_conditioned=bool(self.robot.terrain_boxes),
             terrain_boxes=self.robot.terrain_boxes,
-            lidar_conditioned=config.policy_command == "contact",
+            lidar_conditioned=config.policy_command == "contact" and config.terrain_source == "lidar",
             hidden_dims=self.widths(config.wm_hidden),
             structured=config.wm_structured,
             control_time_step=CONTROL_DT,
@@ -132,7 +132,8 @@ class Trainer:
             window_length=config.wm_window,
             history_length=config.hist,
             action_delay=self.robot.has_action_delay,
-            lidar=config.policy_command == "contact",
+            lidar=config.policy_command == "contact" and config.terrain_source == "lidar",
+            contact_bias=config.policy_command == "contact",
         )
         self.observation_history = torch.zeros(
             config.num_envs, config.hist, self.observation_dim, device=self.device
@@ -192,6 +193,7 @@ class Trainer:
                             "allow_tf32": torch.backends.cuda.matmul.allow_tf32,
                             "compile_world_model": self.config.compile_world_model,
                             "compile_actor": self.config.compile_actor,
+                            "compile_actor_step": self.config.compile_actor_step,
                         }
                     }
                 ),
@@ -225,6 +227,7 @@ class Trainer:
                 self.env.motion_frame_index, self.command_frame_offsets, self.motion,
                 self.env.state() if self.config.policy_command == "contact" else None,
                 getattr(self.env, "terrain_map", None), getattr(self.env, "terrain_pose", None),
+                noisy=True, height_bias=getattr(self.env, "terrain_bias", None),
             )
             self.actor.observation_normalizer.update(observation)
             self.actor.command_normalizer.update(command)

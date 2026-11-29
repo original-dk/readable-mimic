@@ -9,8 +9,9 @@ from readable_mimic.terrain import height_at, height_scan
 
 
 @pytest.fixture
-def stairs_trainer():
+def stairs_trainer(request):
     config = load_config(Path(__file__).parents[1] / "config.stairs.json")
+    config.terrain_source = getattr(request, "param", config.terrain_source)
     config.device = "cpu"
     config.num_envs = config.pi_batch = config.wm_batch = 2
     config.horizon = 3
@@ -53,14 +54,25 @@ def test_reset_sampling_ignores_contact_labels(stairs_trainer):
     assert (~env.motion.ref_foot_contact[frames].any(-1)).any()
 
 
+@pytest.mark.parametrize("stairs_trainer", ["geometry", "lidar"], indirect=True)
 def test_real_genesis_stairs_collection_and_learning(stairs_trainer):
     gs = pytest.importorskip("genesis")
     trainer = stairs_trainer
     try:
         trainer.create_env()
         assert len(trainer.env.simulation.terrain_entities) == 3
+        if trainer.config.terrain_source == "geometry":
+            assert trainer.env.perception is None
+            assert "terrain_map" not in trainer.buffer.fields
+        else:
+            assert trainer.env.perception is not None
+            assert "terrain_map" in trainer.buffer.fields
         assert trainer.env.state()[0].shape == (2, 3)
         trainer.collect(4)
+        steps = trainer.buffer.data["episode_step"][:4]
+        biases = trainer.buffer.data["terrain_bias"][:4]
+        continuing = steps[1:] > 0
+        torch.testing.assert_close(biases[1:][continuing], biases[:-1][continuing])
         assert all(torch.isfinite(value).all() for value in trainer.updates.update_world_model())
         assert all(torch.isfinite(value).all() for value in trainer.updates.update_actor())
         assert torch.isfinite(trainer.updates.rank_reference(torch.tensor([0, 150]), 3)).all()

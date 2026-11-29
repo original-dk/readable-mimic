@@ -33,6 +33,8 @@ def parse_args(argv=None):
     parser.add_argument("--output-dir", default="videos", help="One MP4 per selected trajectory.")
     parser.add_argument("--config", default="config.json")
     parser.add_argument("--dr", help="Fixed DR JSON, shared with deployment playback.")
+    parser.add_argument("--terrain-source", choices=("geometry", "lidar"),
+                        help="Contact policy terrain input; defaults to checkpoint training source. Evaluation scan noise is disabled.")
     parser.add_argument("--motion-dir", help="Override the reference motion directory in the config.")
     parser.add_argument("--motions", default="all", help="Exact clip names separated by | (quote the list).")
     parser.add_argument("--duration", type=float, default=30.0, help="Playback seconds per selected clip.")
@@ -250,6 +252,7 @@ def render_motion(
 
     summary = dict(
         motion=motion.names[clip_index],
+        terrain_source=getattr(motion, "terrain_source", "none"),
         video_frames=steps,
         sim_r=float(reward_sum) / (steps * MAX_STEP_REWARD),
         episode_return=sum(completed_returns) / len(completed_returns) if completed_returns else None,
@@ -289,8 +292,8 @@ def main(argv=None):
     config = load_config(arguments.config, restore_training_config=False)
     checkpoint = torch.load(arguments.checkpoint, map_location="cpu", weights_only=False)
     actor_config = checkpoint["config"]
-    if actor_config.get("policy_command") == "contact" and actor_config.get("terrain_source") != "lidar":
-        raise ValueError("This contact checkpoint predates LiDAR inputs; train a new LiDAR policy")
+    if arguments.terrain_source is not None and actor_config.get("policy_command", "motion") != "contact":
+        raise ValueError("--terrain-source requires a contact-conditioned checkpoint")
     if actor_config["robot"] != config.robot:
         raise ValueError("Checkpoint robot does not match config.robot.")
     torch.manual_seed(arguments.seed)
@@ -318,6 +321,8 @@ def main(argv=None):
     config.policy_command = actor_config.get("policy_command", "motion")
     config.contact_goal_lookahead_s = actor_config.get("contact_goal_lookahead_s", 1.0)
     config.lidar = actor_config.get("lidar", {})
+    config.terrain_source = arguments.terrain_source or actor_config.get("terrain_source", "geometry")
+    config.height_scan_noise = actor_config.get("height_scan_noise", {"uniform": .1, "episode_bias": .05})
     attach_contact_inputs(motion, robot, config)
     history_length, command_frames = (actor_config["hist"], actor_config["goal_frames"])
     actor = Actor(
@@ -351,7 +356,8 @@ def main(argv=None):
 
     def export(renderer=None, render_data=None, ghost=None, native_renderer=None):
         for clip_index in range(len(motion.names)):
-            output_path = output_directory / (motion.names[clip_index] + ".mp4")
+            suffix = f".{config.terrain_source}" if config.policy_command == "contact" else ""
+            output_path = output_directory / (motion.names[clip_index] + suffix + ".mp4")
             render_motion(
                 env,
                 actor,

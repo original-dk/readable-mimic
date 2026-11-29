@@ -23,7 +23,7 @@ def test_contact_command_matches_numpy_at_displaced_rotated_pose(stairs_trainer)
     reference = t.motion.ref_state(frames)
     archive = dict(base_pos_w=reference[0].numpy(), base_rot_mat_w=reference[1].numpy(),
                    contact_targets=t.motion.contact_targets.numpy(), target_valid=t.motion.contact_valid.numpy())
-    settings = dict(policy_command="contact", terrain_boxes=t.robot.terrain_boxes, contact_goal_lookahead_s=1.)
+    settings = dict(policy_command="contact", terrain_source=t.motion.terrain_source, terrain_boxes=t.robot.terrain_boxes, contact_goal_lookahead_s=1.)
     for frame in (0, 150, 300, 435):
         state = list(t.motion.ref_state(torch.tensor([frame])))
         state[0] = state[0] + torch.tensor([[.023, -.041, .012]])
@@ -132,4 +132,6 @@ def test_contact_export_and_headless_play(stairs_trainer, tmp_path):
     with np.load(output.with_suffix(".motion.npz")) as archive:
         assert archive["contact_targets"].shape == (436, 9, 3)
     # Real native playback verifies loading the exported contact arrays and computing inputs.
-    play(output, duration=.04, headless=True)
+    for source in ("geometry", "lidar"):
+        summaries = play(output, duration=.04, headless=True, terrain_source=source)
+        assert summaries[0]["terrain_source"] == source

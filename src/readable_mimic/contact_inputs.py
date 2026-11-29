@@ -10,6 +10,7 @@ import torch
 
 from .rotations import yaw_mat, mv3
 from .lidar import query_snapshot
+from .terrain import height_scan
 
 CONTACT_BODIES = (
     "left_ankle_roll_link", "right_ankle_roll_link",
@@ -47,6 +48,8 @@ def attach_contact_inputs(motion, robot, config):
             flags.append(archive["contact_flags"][indices])
             bodies.append(archive["body_positions"][indices])
     motion.contact_conditioned = True
+    motion.terrain_source = config.terrain_source
+    motion.height_scan_noise = config.height_scan_noise
     motion.lidar_settings = config.lidar
     motion.terrain_boxes = robot.terrain_boxes
     motion.contact_targets = torch.tensor(np.concatenate(targets), device=motion.device, dtype=torch.float32)
@@ -58,7 +61,15 @@ def attach_contact_inputs(motion, robot, config):
     motion.ref_foot_contact = motion.contact_flags[:, :2].bool()
 
 
-def contact_command(state, frames, motion, terrain_map=None, terrain_pose=None):
+def terrain_scan(state, motion, shape=(17, 11), terrain_map=None, terrain_pose=None):
+    if motion.terrain_source == "geometry":
+        return height_scan(state, motion.terrain_boxes, shape)
+    if motion.terrain_source == "lidar":
+        return query_snapshot(state, terrain_map, terrain_pose, shape)[0]
+    raise ValueError("Unknown terrain source")
+
+
+def contact_command(state, frames, motion, terrain_map=None, terrain_pose=None, noisy=False, height_bias=None):
     p, rotation = state[:2]
     world_to_yaw = yaw_mat(rotation).transpose(-1, -2)
     targets = mv3(world_to_yaw.unsqueeze(-3), motion.contact_targets[frames] - p.unsqueeze(-2))
@@ -69,7 +80,14 @@ def contact_command(state, frames, motion, terrain_map=None, terrain_pose=None):
     direction = delta / delta.norm(dim=-1, keepdim=True).clamp_min(.3)
     relative = world_to_yaw @ yaw_mat(motion.base_rotation(goal_frames))
     heading = torch.atan2(relative[..., 1, 0], relative[..., 0, 0]).unsqueeze(-1)
-    return torch.cat((query_snapshot(state, terrain_map, terrain_pose, (9, 7))[0], targets.flatten(-2), direction, heading), -1)
+    scan = terrain_scan(state, motion, (9, 7), terrain_map, terrain_pose)
+    if noisy:
+        # Actor observation randomization only; critic/WM retain clean terrain inputs.
+        amount = motion.height_scan_noise["uniform"]
+        scan = scan + (2 * torch.rand_like(scan) - 1) * amount
+        if height_bias is not None:
+            scan = scan + height_bias
+    return torch.cat((scan, targets.flatten(-2), direction, heading), -1)
 
 
 def contact_critic_input(state, frames, xi, task, previous_target, last_action, terrain_map=None, terrain_pose=None):
@@ -85,7 +103,7 @@ def contact_critic_input(state, frames, xi, task, previous_target, last_action, 
     body_pos = m.contact_body_positions[frames]
     ref_body = mv3(yaw_mat(ref[1]).transpose(-1, -2).unsqueeze(-3), body_pos - ref[0].unsqueeze(-2))
     features = [observation, mv3(state[1].transpose(-1, -2), state[2]),
-                query_snapshot(state, terrain_map, terrain_pose)[0], ref_kinematics, ref_body.flatten(-2), m.contact_flags[frames], xi]
+                terrain_scan(state, m, terrain_map=terrain_map, terrain_pose=terrain_pose), ref_kinematics, ref_body.flatten(-2), m.contact_flags[frames], xi]
     if previous_target is not None:
         features.append(previous_target - state[4])
     return torch.cat(features, -1)

@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from test_stairs_tracking import stairs_trainer as stairs_trainer
-from readable_mimic.lidar import ElevationMap, HeadLidar, LidarConfig, query_snapshot
+from readable_mimic.lidar import ElevationMap, HeadLidar, LidarConfig, LidarPerception, query_snapshot
 from readable_mimic.deployment.lidar import NativeLidar, draw_lidar
 from readable_mimic.buffer import ReplayBuffer
 
@@ -91,3 +91,37 @@ def test_replay_owns_map_snapshot_and_preserves_pose():
     start, history = buffer.starts_at(torch.tensor([0]), torch.tensor([0]))
     assert (start["terrain_map"] == .5).all()
     torch.testing.assert_close(start["terrain_pose"], torch.tensor([[1., 2., 3., 1., 0.]]))
+
+
+def test_mount_chain_matches_full_fk_without_computing_limbs(stairs_trainer, monkeypatch):
+    t = stairs_trainer
+    state = t.motion.ref_state(torch.tensor([0, 70, 150, 250, 400]))
+    sensor = HeadLidar(t.robot, t.kinematics, LidarConfig(rays=16), "cpu")
+    p, r = t.kinematics.forward(*state, all_bodies=True)[:2]
+    expected_p = p[:, sensor.owner] + (r[:, sensor.owner] @ sensor.offset[:, None]).squeeze(-1)
+    expected_r = r[:, sensor.owner] @ sensor.rotation
+    def unexpected(*args, **kwargs):
+        raise AssertionError("LiDAR must not compute whole-body FK")
+    monkeypatch.setattr(t.kinematics, "forward", unexpected)
+    actual_p, actual_r = sensor.pose(state)
+    torch.testing.assert_close(actual_p, expected_p, rtol=0, atol=0)
+    torch.testing.assert_close(actual_r, expected_r, rtol=1e-6, atol=1e-7)
+    assert len(sensor.pose_chain) < t.kinematics.num_bodies // 2
+
+
+def test_batching_and_subset_reset_preserve_other_maps(stairs_trainer):
+    t = stairs_trainer
+    state = t.motion.ref_state(torch.tensor([0, 100, 200]))
+    contexts = []
+    for batch_size in (1, 3):
+        sensor = LidarPerception(t.robot, t.kinematics, 3, "cpu", {**t.config.lidar, "rays": 512, "batch_size": batch_size})
+        contexts.append(sensor.update(state, torch.arange(3)))
+    for a, b in zip(*contexts):
+        torch.testing.assert_close(a, b, equal_nan=True, rtol=0, atol=0)
+    old = sensor.map.heights[[0, 2]].clone()
+    old_steps = sensor.steps.clone()
+    maps, poses = sensor.update(state, reset_ids=torch.tensor([1]), snapshot_ids=torch.tensor([1]))
+    assert maps.shape == (1, 187)
+    assert poses.shape == (1, 5)
+    torch.testing.assert_close(sensor.map.heights[[0, 2]], old, rtol=0, atol=0)
+    torch.testing.assert_close(sensor.steps[[0, 2]], old_steps[[0, 2]])

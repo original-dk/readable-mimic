@@ -101,13 +101,13 @@ def compute_future_motion_frames(motion_frame_index, command_frame_offsets, moti
     return torch.minimum(future_frames, clip_end_frames[..., None])
 
 
-def compute_command(motion_frame_index: torch.Tensor, command_frame_offsets, motion, state=None, terrain_map=None, terrain_pose=None) -> torch.Tensor:
+def compute_command(motion_frame_index: torch.Tensor, command_frame_offsets, motion, state=None, terrain_map=None, terrain_pose=None, noisy=False, height_bias=None) -> torch.Tensor:
     """Policy command; contact commands are expressed relative to the current robot pose."""
     if getattr(motion, "contact_conditioned", False):
         from .contact_inputs import contact_command
         if state is None:
             raise ValueError("Contact command requires current robot state")
-        return contact_command(state, motion_frame_index, motion, terrain_map, terrain_pose)
+        return contact_command(state, motion_frame_index, motion, terrain_map, terrain_pose, noisy, height_bias)
     future_frames = compute_future_motion_frames(motion_frame_index, command_frame_offsets, motion)
     base_heading_rot_mat_w = yaw_mat(motion.base_rotation(motion_frame_index))
     world_to_heading = base_heading_rot_mat_w.transpose(-1, -2).unsqueeze(1)

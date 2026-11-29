@@ -11,7 +11,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .rotations import yaw_mat
+from .rotations import yaw_mat, mv3, mm3, axis_angle_to_mat
 
 SCAN_SHAPE = (17, 11)
 MAP_SIZE = 17 * 11
@@ -31,10 +31,13 @@ class LidarConfig:
     resolution: float = .03
     noise_std: float = 0.
     unknown_height: float = -4.
+    batch_size: int = 128
 
     def __post_init__(self):
         if self.rays < 1 or not 0 <= self.range_min < self.range_max:
             raise ValueError("Invalid LiDAR ray count or range")
+        if not isinstance(self.batch_size, int) or isinstance(self.batch_size, bool) or self.batch_size < 1:
+            raise ValueError("LiDAR batch_size must be a positive integer")
         if not -90 <= self.elevation_min < self.elevation_max <= 90:
             raise ValueError("Invalid LiDAR elevation field of view")
         if self.frequency <= 0 or self.frequency > 50 or self.resolution <= 0 or self.noise_std < 0:
@@ -48,6 +51,7 @@ class LidarConfig:
 class HeadLidar:
     def __init__(self, robot, kinematics, config, device):
         self.config, self.kinematics = config, kinematics
+        self.device = device
         self.boxes = robot.terrain_boxes
         model = mujoco.MjModel.from_xml_path(robot.mjcf_path)
         data = mujoco.MjData(model)
@@ -59,6 +63,12 @@ class HeadLidar:
             if owner == 0:
                 raise ValueError("LiDAR mount has no tracked moving ancestor")
         self.owner = kinematics.body_names.index(model.body(owner).name)
+        chain = []
+        index = self.owner
+        while kinematics.parent_indices[index] >= 0:
+            chain.append(index)
+            index = kinematics.parent_indices[index]
+        self.pose_chain = tuple(reversed(chain))
         owner_rotation = data.xmat[owner].reshape(3, 3)
         body_rotation = data.xmat[body].reshape(3, 3)
         mount = data.xpos[body] + body_rotation @ np.asarray(config.offset)
@@ -73,25 +83,42 @@ class HeadLidar:
         horizontal = (1 - vertical.square()).sqrt()
         self.directions = torch.stack((horizontal * azimuth.cos(), horizontal * azimuth.sin(), vertical), -1)
 
+    @property
+    def boxes(self):
+        return self._boxes
+
+    @boxes.setter
+    def boxes(self, boxes):
+        self._boxes = tuple(boxes)
+        self.box_tensors = tuple((torch.tensor(box[:3], device=self.device, dtype=torch.float32),
+                                  torch.tensor(box[3:], device=self.device, dtype=torch.float32)) for box in boxes)
+
     def pose(self, state):
-        positions, rotations = self.kinematics.forward(*state, all_bodies=True)[:2]
-        rotation = rotations[..., self.owner, :, :]
-        origin = positions[..., self.owner, :] + (rotation @ self.offset[..., None]).squeeze(-1)
+        # Only the base-to-mount chain matters. Arms/legs and velocities are unnecessary.
+        position, rotation = state[:2]
+        kinematics = self.kinematics
+        for index in self.pose_chain:
+            position = position + mv3(rotation, kinematics.joint_origin_pos[index])
+            rotation = mm3(mm3(rotation, kinematics.joint_origin_rot_mat[index]),
+                           axis_angle_to_mat(kinematics.joint_axes[index], state[4][..., kinematics.body_joint_indices[index]]))
+        origin = position + (rotation @ self.offset[..., None]).squeeze(-1)
         return origin, rotation @ self.rotation
 
     @torch.no_grad()
     def cast(self, state):
         origin, rotation = self.pose(state)
+        return self.cast_pose(origin, rotation)
+
+    @torch.no_grad()
+    def cast_pose(self, origin, rotation):
         direction = self.directions @ rotation.transpose(-1, -2)
         start = origin.unsqueeze(-2)
         dz = direction[..., 2]
         ground_distance = -start[..., 2] / torch.where(dz.abs() > 1e-8, dz, torch.ones_like(dz))
         distance = torch.where((dz < -1e-8) & (ground_distance >= 0), ground_distance, torch.inf)
-        for box in self.boxes:
-            center = origin.new_tensor(box[:3])
-            half = origin.new_tensor(box[3:])
-            parallel = direction.abs() < 1e-8
-            safe_direction = torch.where(parallel, torch.ones_like(direction), direction)
+        parallel = direction.abs() < 1e-8
+        safe_direction = torch.where(parallel, torch.ones_like(direction), direction)
+        for center, half in self.box_tensors:
             a, b = (center - half - start) / safe_direction, (center + half - start) / safe_direction
             near = torch.where(parallel, -torch.inf, torch.minimum(a, b)).amax(-1)
             far = torch.where(parallel, torch.inf, torch.maximum(a, b)).amin(-1)
@@ -121,6 +148,7 @@ class ElevationMap:
         self.heights = torch.full((num_envs, *self.shape), -torch.inf, device=device)
         self.filled = self.heights.clone()
         self.center = torch.zeros(num_envs, 2, device=device)
+        self.ids = torch.arange(num_envs, device=device)
 
     def reset(self, ids, positions):
         self.heights[ids] = -torch.inf
@@ -139,16 +167,18 @@ class ElevationMap:
             scan = self.grid_filter(scan.view(-1, *self.shape), origin).flatten(1)
         old = self.heights[ids].flatten(1)
         # Preserve previously observed upper surfaces when a later scan sees the floor below them.
-        self.heights[ids] = torch.maximum(old, scan).view(-1, *self.shape)
-        heights = self.heights[ids]
+        heights = torch.maximum(old, scan).view(-1, *self.shape)
+        self.heights[ids] = heights
         known = torch.isfinite(heights)
         minimum = torch.where(known, heights, torch.inf)
-        filled = -F.max_pool2d(-minimum[:, None], 7, stride=1, padding=3)[:, 0]
+        # A square min filter is separable: two 7-tap passes equal one 49-tap pass.
+        vertical = F.max_pool2d(-minimum[:, None], (7, 1), stride=1, padding=(3, 0))
+        filled = -F.max_pool2d(vertical, (1, 7), stride=1, padding=(0, 3))[:, 0]
         self.filled[ids] = torch.where(known, heights, filled)
 
     def snapshot(self, state, ids=None):
         if ids is None:
-            ids = torch.arange(len(self.center), device=self.center.device)
+            ids = self.ids
         xy = scan_world_xy(state, SCAN_SHAPE)
         relative = xy - self.center[ids, None]
         # Neighborhood fill is cached at the measurement rate, not rebuilt at policy rate.
@@ -203,7 +233,7 @@ class LidarPerception:
         self.latest_cloud = None
 
     @torch.no_grad()
-    def update(self, state, reset_ids=None):
+    def update(self, state, reset_ids=None, snapshot_ids=None):
         if reset_ids is not None:
             self.map.reset(reset_ids, state[0][reset_ids])
             self.steps[reset_ids] = 0
@@ -211,15 +241,16 @@ class LidarPerception:
         else:
             self.steps += 1
             ids = (self.steps % self.period == 0).nonzero().flatten()
-        for chunk in ids.split(32):
-            if not len(chunk):
-                continue
-            substate = tuple(part[chunk] for part in state)
-            moved = (substate[0][..., :2] - self.map.center[chunk]).abs()
-            recenter = (moved[..., 0] > 2.) | (moved[..., 1] > 1.)
-            if recenter.any():
-                self.map.reset(chunk[recenter], substate[0][recenter])
-            origin, points, hit = self.sensor.cast(substate)
-            self.map.integrate(chunk, origin, points, hit)
-            self.latest_cloud = (origin, points, hit)
+        if len(ids):
+            moved = (state[0][ids, :2] - self.map.center[ids]).abs()
+            recenter_ids = ids[((moved[..., 0] > 2.) | (moved[..., 1] > 1.)).nonzero().flatten()]
+            self.map.reset(recenter_ids, state[0][recenter_ids])
+            origin, rotation = self.sensor.pose(tuple(part[ids] for part in state))
+        for offset in range(0, len(ids), self.config.batch_size):
+            chunk = ids[offset:offset + self.config.batch_size]
+            origin_chunk, points, hit = self.sensor.cast_pose(origin[offset:offset + len(chunk)], rotation[offset:offset + len(chunk)])
+            self.map.integrate(chunk, origin_chunk, points, hit)
+            self.latest_cloud = (origin_chunk, points, hit)
+        if snapshot_ids is not None:
+            return self.map.snapshot(tuple(part[snapshot_ids] for part in state), snapshot_ids)
         return self.map.snapshot(state)

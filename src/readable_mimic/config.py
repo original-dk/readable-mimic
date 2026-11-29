@@ -22,13 +22,15 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
     values.setdefault("scene_path", None)
     values.setdefault("policy_command", "motion")
     values.setdefault("lidar", {})
-    values.setdefault("terrain_source", "lidar" if values["policy_command"] == "contact" else "none")
+    values.setdefault("terrain_source", "geometry" if values["policy_command"] == "contact" else "none")
+    values.setdefault("height_scan_noise", {"uniform": .1, "episode_bias": .05})
     values.setdefault("contact_goal_lookahead_s", 1.0)
     values.setdefault("resume", None)
     values.setdefault("failure_reset_fraction", values.get("fail_reset", 0.0))
     values.setdefault("profile_speed", False)
     values.setdefault("compile_world_model", True)
     values.setdefault("compile_actor", True)
+    values.setdefault("compile_actor_step", values["compile_actor"])
     values.setdefault("allow_tf32", True)
     values.setdefault("simulator", "mujoco")
     values.setdefault(
@@ -59,15 +61,14 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
 
         checkpoint = torch.load(values["resume"], map_location="cpu", weights_only=False)
         saved_config = checkpoint["config"]
-        saved_source = saved_config.get("terrain_source", "geometry" if saved_config.get("policy_command") == "contact" else "none")
-        if values["terrain_source"] != saved_source:
-            raise ValueError("Cannot resume a different terrain perception source; start a new training run")
         if values["policy_command"] != saved_config.get("policy_command", "motion"):
             raise ValueError("Cannot resume a different policy_command input format; start a new training run")
         runtime_fields = (
             "device",
             "num_threads",
             "motion_dir",
+            "terrain_source",
+            "height_scan_noise",
             "failure_reset_fraction",
             "log_dir",
             "resume",
@@ -79,6 +80,7 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
             "profile_speed",
             "compile_world_model",
             "compile_actor",
+            "compile_actor_step",
             "allow_tf32",
             "simulator",
             "genesis",
@@ -92,8 +94,12 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
     if values["policy_command"] == "contact":
         from .lidar import LidarConfig
         LidarConfig(**values["lidar"])
-        if values["terrain_source"] != "lidar":
-            raise ValueError("Contact policies require terrain_source=lidar")
+        if values["terrain_source"] not in ("geometry", "lidar"):
+            raise ValueError("Contact policies require terrain_source=geometry or lidar")
+        noise = values["height_scan_noise"]
+        import math
+        if set(noise) != {"uniform", "episode_bias"} or any(not math.isfinite(v) or v < 0 for v in noise.values()):
+            raise ValueError("height_scan_noise requires nonnegative finite uniform and episode_bias")
     if not .5 <= values["contact_goal_lookahead_s"] <= 1.5:
         raise ValueError("contact_goal_lookahead_s must be in [0.5, 1.5]")
     config = SimpleNamespace(**values)

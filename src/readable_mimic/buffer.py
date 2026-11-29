@@ -37,11 +37,14 @@ class ReplayBuffer:
         history_length,
         action_delay=False,
         lidar=False,
+        contact_bias=False,
     ):
         self.capacity, self.num_envs, self.device = (capacity, num_envs, device)
         self.fields = fields(num_joints, xi_dim, action_delay)
         if lidar:
             self.fields.update(terrain_map=(187, torch.float16), terrain_pose=(5, torch.float32))
+        if contact_bias:
+            self.fields["terrain_bias"] = (1, torch.float32)
         self.data = {}
         for field_name, (shape, dtype) in self.fields.items():
             storage_shape = (capacity, num_envs) + ((shape,) if isinstance(shape, int) else shape)
@@ -113,4 +116,6 @@ class ReplayBuffer:
         if "terrain_map" in self.data:
             start["terrain_map"] = self.data["terrain_map"][row_indices, env_indices]
             start["terrain_pose"] = self.data["terrain_pose"][row_indices, env_indices]
+        if "terrain_bias" in self.data:
+            start["terrain_bias"] = self.data["terrain_bias"][row_indices, env_indices]
         return (start, history)

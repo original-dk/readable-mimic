@@ -29,6 +29,16 @@ def compute_command(motion, frame, end_frame, command_frames, *, settings=None, 
         if base_pos is None or base_rotation is None:
             raise ValueError("Contact deployment requires the current robot base pose")
         world_to_yaw = yaw_matrix(base_rotation).T
+        if settings.get("terrain_source", "lidar") == "geometry":
+            x, y = np.meshgrid(np.arange(-4, 5) * .1, np.arange(-3, 4) * .1, indexing="ij")
+            world = base_pos[:2] + np.stack((x.ravel(), y.ravel()), -1) @ world_to_yaw[:2, :2]
+            heights = np.zeros(63)
+            for cx, cy, cz, sx, sy, sz in settings["terrain_boxes"]:
+                inside = (np.abs(world[:, 0] - cx) <= sx) & (np.abs(world[:, 1] - cy) <= sy)
+                heights = np.maximum(heights, np.where(inside, cz + sz, 0.))
+            terrain_scan = heights - base_pos[2]
+        elif settings.get("terrain_source", "lidar") != "lidar":
+            raise ValueError("Unknown terrain source")
         if terrain_scan is None:
             raise ValueError("Contact deployment requires a LiDAR map scan; geometry fallback is disabled")
         heights = np.asarray(terrain_scan).reshape(63)

@@ -22,8 +22,6 @@ def export_policy(checkpoint_path, config_path, output_path):
     config = load_config(config_path, restore_training_config=False)
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     actor_config = checkpoint["config"]
-    if actor_config.get("policy_command") == "contact" and actor_config.get("terrain_source") != "lidar":
-        raise ValueError("This contact checkpoint predates LiDAR inputs; train a new LiDAR policy")
     from readable_mimic.terrain import configure_scene
     robot = configure_scene(get_robot(actor_config["robot"]), config)
     num_joints = robot.num_joints
@@ -79,6 +77,8 @@ def export_policy(checkpoint_path, config_path, output_path):
     from readable_mimic.contact_inputs import attach_contact_inputs
     config.policy_command = actor_config.get("policy_command", "motion")
     config.lidar = actor_config.get("lidar", {})
+    config.terrain_source = actor_config.get("terrain_source", "geometry")
+    config.height_scan_noise = actor_config.get("height_scan_noise", {"uniform": .1, "episode_bias": .05})
     config.contact_goal_lookahead_s = actor_config.get("contact_goal_lookahead_s", 1.)
     attach_contact_inputs(motion, robot, config)
     motion_path = output.with_suffix(".motion.npz")
@@ -107,7 +107,7 @@ def export_policy(checkpoint_path, config_path, output_path):
         "robot": robot.name,
         "terrain_boxes": list(robot.terrain_boxes),
         "policy_command": actor_config.get("policy_command", "motion"),
-        "terrain_source": "lidar" if contact_conditioned else "none",
+        "terrain_source": actor_config.get("terrain_source", "geometry") if contact_conditioned else "none",
         "lidar": actor_config.get("lidar", {}),
         "contact_goal_lookahead_s": actor_config.get("contact_goal_lookahead_s", 1.),
         "actor_weights": "ema" if use_average else "actor",

@@ -82,7 +82,7 @@ class TrainingUpdates:
                 dynamic=False,
                 options={"triton.cudagraphs": False},
             )
-        if config.compile_actor and torch.device(self.device).type == "cuda":
+        if (config.compile_actor or getattr(config, "compile_actor_step", False)) and torch.device(self.device).type == "cuda":
             self.policy_gradient_loss = torch.compile(
                 self.policy_gradient_loss,
                 fullgraph=True,
@@ -101,6 +101,7 @@ class TrainingUpdates:
                 dynamic=False,
                 options={"triton.cudagraphs": False},
             )
+        if config.compile_actor and torch.device(self.device).type == "cuda":
             self.reward_and_termination = torch.compile(
                 self.reward_and_termination,
                 fullgraph=True,
@@ -153,7 +154,7 @@ class TrainingUpdates:
         )
         history = transforms.compute_observation_history(observation, self.history_length)
         terrain_map = terrain_pose = None
-        if getattr(self.motion, "contact_conditioned", False):
+        if getattr(self.motion, "terrain_source", None) == "lidar":
             from .lidar import LidarPerception
             perception = LidarPerception(self.robot, self.motion.kinematics, len(frames), self.device, self.motion.lidar_settings)
             terrain_map, terrain_pose = perception.update(state, torch.arange(len(frames), device=self.device))
@@ -221,6 +222,7 @@ class TrainingUpdates:
         previous_target=None,
         terrain_map=None,
         terrain_pose=None,
+        height_bias=None,
     ):
         action = self.actor(observation_history, command)
         if action_perturbation is not None:
@@ -238,7 +240,7 @@ class TrainingUpdates:
             action,
             observation_history,
             next_motion_frame_index,
-            transforms.compute_command(next_motion_frame_index, self.command_frame_offsets, self.motion, next_state, terrain_map, terrain_pose),
+            transforms.compute_command(next_motion_frame_index, self.command_frame_offsets, self.motion, next_state, terrain_map, terrain_pose, noisy=noisy, height_bias=height_bias),
         )
 
     def reward_and_termination(self, state, motion_frame_index, action, last_action, init_root, init_f):
@@ -371,7 +373,7 @@ class TrainingUpdates:
         action_perturbations, policy_histories, policy_commands = [], [], []
         batch_size = self.config.pi_batch
         initial_command = transforms.compute_command(
-            motion_frame_index, self.command_frame_offsets, self.motion, state, terrain_map, terrain_pose
+            motion_frame_index, self.command_frame_offsets, self.motion, state, terrain_map, terrain_pose, noisy=True, height_bias=start.get("terrain_bias")
         )
         command = initial_command
         initial_state = state
@@ -401,6 +403,7 @@ class TrainingUpdates:
                 command,
                 action_perturbation=perturbation,
                 previous_target=previous_target, terrain_map=terrain_map, terrain_pose=terrain_pose,
+                height_bias=start.get("terrain_bias"),
             )
             if self.robot.has_action_delay:
                 previous_target = self.default_joint_pos + xi[:, 1:1 + self.robot.num_joints] + self.action_scale * last_action
