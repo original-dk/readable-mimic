@@ -133,8 +133,20 @@ class ModelRankedReset(nn.Module):
         return self.starts[self.valid_bins]
 
     @torch.no_grad()
-    def sample(self, count):
+    def sample(self, count, clips=None):
         device = self.valid_bins.device
+        if clips is not None:
+            from .terrain import sample_clip_bins
+            bins, valid = sample_clip_bins(self.motion, clips, self.valid_bins)
+            if not valid.all():
+                raise ValueError("Assigned motion has no legal model-ranked reset bins")
+            choice = torch.rand(count, device=device)
+            for mask, use in ((self.hard, (choice >= .5) & (choice < .9)), (self.past, choice >= .9)):
+                pool = self.valid_bins[mask]
+                if len(pool):
+                    draw, available = sample_clip_bins(self.motion, clips, pool)
+                    bins = torch.where(use & available, draw, bins)
+            return self.starts[bins] + (torch.rand(count, device=device) * self.counts[bins]).long()
         uniform = torch.randint(len(self.valid_bins), (count,), device=device)
         hard = self.hard.nonzero().flatten()
         past = self.past.nonzero().flatten()

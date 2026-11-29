@@ -227,7 +227,8 @@ class TrainingUpdates:
         action = self.actor(observation_history, command)
         if action_perturbation is not None:
             action = action + action_perturbation
-        next_state = self.world_model.step(state, action, last_action, normalized_xi, previous_target, terrain_map, terrain_pose)
+        geometry = self.motion.terrain_bank.for_frames(motion_frame_index) if hasattr(self.motion, "terrain_bank") else terrain_map
+        next_state = self.world_model.step(state, action, last_action, normalized_xi, previous_target, geometry, terrain_pose)
         next_motion_frame_index = motion_frame_index + 1
         next_observation = transforms.compute_observation(
             next_state, action, xi, next_motion_frame_index, self.motion, self.default_joint_pos,
@@ -284,6 +285,10 @@ class TrainingUpdates:
             )
         if "terrain_map" in windows:
             maps = windows["terrain_map"][:num_samples]
+            if hasattr(self.motion, "terrain_bank"):
+                from .terrain import mirror_boxes
+                out["terrain_map"] = torch.cat((mirror_boxes(maps), windows["terrain_map"][num_samples:]))
+                return out
             mirrored = maps.reshape(*maps.shape[:-1], 17, 11).flip(-1).reshape_as(maps)
             out["terrain_map"] = torch.cat((mirrored, windows["terrain_map"][num_samples:]))
             poses = windows["terrain_pose"][:num_samples].clone()
@@ -294,6 +299,8 @@ class TrainingUpdates:
 
     def update_world_model(self):
         windows = self.buffer.sample_windows(self.config.wm_batch)
+        if hasattr(self.motion, "terrain_bank"):
+            windows["terrain_map"] = self.motion.terrain_bank.for_frames(windows["motion_frame_index"])
         if self.mirror is not None:
             windows = self.mirror_windows(windows, int(self.config.wm_batch * self.config.wm_mirror))
         self.timer.record("world_model_prepare")

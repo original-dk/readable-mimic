@@ -20,6 +20,7 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
     values = json.loads(path.read_text(encoding="utf-8"))
     values.setdefault("grad_optimization", {})
     values.setdefault("scene_path", None)
+    values.setdefault("terrain_manifest", None)
     values.setdefault("policy_command", "motion")
     values.setdefault("lidar", {})
     values.setdefault("terrain_source", "geometry" if values["policy_command"] == "contact" else "none")
@@ -53,7 +54,7 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
         values["motion_dir"] = str((path.parent / motion_directories).resolve())
     else:
         raise ValueError("motion_dir must be a directory string or a nonempty list of directories")
-    for key in ("log_dir", "resume", "scene_path"):
+    for key in ("log_dir", "resume", "scene_path", "terrain_manifest"):
         if values[key] is not None:
             values[key] = str((path.parent / values[key]).resolve())
     if restore_training_config and values["resume"] is not None:
@@ -67,6 +68,8 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
             "device",
             "num_threads",
             "motion_dir",
+            "terrain_manifest",
+            "scene_path",
             "terrain_source",
             "height_scan_noise",
             "failure_reset_fraction",
@@ -96,6 +99,9 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
         LidarConfig(**values["lidar"])
         if values["terrain_source"] not in ("geometry", "lidar"):
             raise ValueError("Contact policies require terrain_source=geometry or lidar")
+    if values["terrain_manifest"] and (values["policy_command"] != "contact" or values["terrain_source"] != "geometry" or values["simulator"] != "genesis"):
+        raise ValueError("Multi-terrain manifests currently require contact policies, geometry scans and Genesis")
+    if values["policy_command"] == "contact":
         noise = values["height_scan_noise"]
         import math
         required = {"uniform", "episode_bias"}

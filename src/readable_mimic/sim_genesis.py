@@ -38,7 +38,23 @@ class GenesisSim:
         )
         self.ground = self.scene.add_entity(gs.morphs.Plane())
         from .terrain import add_genesis_boxes
-        self.terrain_entities = add_genesis_boxes(self.scene, robot.terrain_boxes)
+        self.scene_clip_ids = None
+        if robot.terrain_scenes:
+            from genesis.engine.solvers.kinematic_solver import _balanced_variant_mapping
+            if num_envs < len(robot.terrain_scenes):
+                raise ValueError("Multi-terrain training requires num_envs >= number of motion scenes")
+            self.scene_clip_ids = torch.as_tensor(
+                _balanced_variant_mapping(len(robot.terrain_scenes), num_envs), device=self.device, dtype=torch.long)
+            self.terrain_entities = []
+            for slot in range(max(map(len, robot.terrain_scenes))):
+                variants = []
+                for boxes in robot.terrain_scenes:
+                    box = boxes[slot] if slot < len(boxes) else (0, 0, -10, 1, 0, 0, 0, .01, .01, .01)
+                    variants.append(gs.morphs.Box(pos=box[:3], quat=box[3:7], size=box[7:],
+                                                   fixed=True, batch_fixed_verts=True))
+                self.terrain_entities.append(self.scene.add_entity(variants))
+        else:
+            self.terrain_entities = add_genesis_boxes(self.scene, robot.terrain_boxes)
         self.robot = self.scene.add_entity(gs.morphs.MJCF(file=robot.mjcf_path, align=False))
         self.scene.build(n_envs=num_envs, env_spacing=(0.0, 0.0))
         joints = [self.robot.get_joint(name) for name in robot.joint_names]

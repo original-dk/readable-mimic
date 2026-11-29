@@ -53,6 +53,12 @@ class RobotSpec:
     terrain_boxes: tuple[tuple[float, ...], ...] = ()
     action_delay_steps: int = 0
     "Optional fixed training delay in physical steps, superseded by a nonzero random delay range."
+    terrain_scenes: tuple = ()
+    terrain_motion_names: tuple[str, ...] = ()
+
+    @property
+    def has_terrain(self):
+        return bool(self.terrain_boxes) or bool(self.terrain_scenes)
 
     @property
     def num_joints(self) -> int:

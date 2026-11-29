@@ -48,7 +48,9 @@ class Trainer:
         self.robot = configure_scene(self.robot, config)
         self.kinematics = Kinematics(self.robot, self.device)
         self.motion = ReferenceMotion.from_dir(config.motion_dir, self.robot, self.kinematics, self.device)
-        if self.robot.terrain_boxes:
+        if self.robot.terrain_scenes and tuple(Path(p).name for p in self.motion.files) != self.robot.terrain_motion_names:
+            raise ValueError("Training motion files must exactly match terrain_manifest order")
+        if self.robot.has_terrain:
             attach_contact_labels(self.motion)
         from .contact_inputs import attach_contact_inputs
         attach_contact_inputs(self.motion, self.robot, config)
@@ -68,7 +70,7 @@ class Trainer:
             self.robot.tracked_bodies.index(name)
             for name in ("left_ankle_roll_link", "right_ankle_roll_link")
         ]
-        if config.ref_contact_fix and not self.robot.terrain_boxes:
+        if config.ref_contact_fix and not self.robot.has_terrain:
             self.motion.set_ref_foot_contact(self.task.feet)
         joint_count = self.robot.num_joints
         command_dim = transforms.compute_command_dim(self.robot.num_joints, config.goal_frames, config.policy_command == "contact")
@@ -76,7 +78,8 @@ class Trainer:
             joint_count,
             self.xi_dim,
             use_last_action=self.robot.has_action_delay,
-            scene_conditioned=bool(self.robot.terrain_boxes),
+            scene_conditioned=self.robot.has_terrain,
+            terrain_batched=bool(self.robot.terrain_scenes),
             terrain_boxes=self.robot.terrain_boxes,
             lidar_conditioned=config.policy_command == "contact" and config.terrain_source == "lidar",
             hidden_dims=self.widths(config.wm_hidden),
@@ -94,7 +97,7 @@ class Trainer:
         ).to(self.device)
         self.critic = Critic(
             transforms.compute_critic_input_dim(
-                joint_count, len(self.robot.tracked_bodies), self.xi_dim, command_dim, self.robot.has_action_delay, bool(self.robot.terrain_boxes), config.policy_command == "contact"
+                joint_count, len(self.robot.tracked_bodies), self.xi_dim, command_dim, self.robot.has_action_delay, self.robot.has_terrain, config.policy_command == "contact"
             )
         ).to(self.device)
         self.world_model_optimizer = make_optimizer(
@@ -254,7 +257,9 @@ class Trainer:
                 self.xi_center,
                 self.xi_scale,
                 previous_target=transition.get("previous_target"),
-                terrain_map=transition.get("terrain_map"), terrain_pose=transition.get("terrain_pose"),
+                terrain_map=(self.motion.terrain_bank.for_frames(transition["motion_frame_index"])
+                             if hasattr(self.motion, "terrain_bank") else transition.get("terrain_map")),
+                terrain_pose=transition.get("terrain_pose"),
             )
             self.world_model.input_normalizer.update(inputs)
             self.world_model.output_normalizer.update(targets)

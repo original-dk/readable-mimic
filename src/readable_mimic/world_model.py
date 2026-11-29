@@ -11,6 +11,8 @@ class WorldModel(nn.Module):
 
     With ``use_last_action`` the model receives the preceding issued position target,
     relative to the current joints. This includes the reset target before the first action.
+    With ``terrain_batched``, terrain_map carries the sample's raw box geometry
+    (B,K,10), reconstructed from its replay frame; other modes retain their existing inputs.
     """
 
     def __init__(
@@ -24,11 +26,13 @@ class WorldModel(nn.Module):
         scene_conditioned: bool = False,
         terrain_boxes=(),
         lidar_conditioned=False,
+        terrain_batched=False,
     ):
         super().__init__()
         self.scene_conditioned = scene_conditioned
         self.terrain_boxes = terrain_boxes
         self.lidar_conditioned = lidar_conditioned
+        self.terrain_batched = terrain_batched
         self.num_joints = num_joints
         self.use_last_action = use_last_action
         self.structured, self.control_time_step = (structured, control_time_step)
@@ -55,6 +59,10 @@ class WorldModel(nn.Module):
             if self.lidar_conditioned:
                 from .lidar import query_snapshot
                 scan = query_snapshot(state, terrain_map, terrain_pose)[0]
+            elif self.terrain_batched:
+                if terrain_map is None:
+                    raise ValueError("Multi-terrain world model requires the sample's box geometry")
+                scan = height_scan(state, terrain_map)
             else:
                 scan = height_scan(state, self.terrain_boxes)
             features = torch.cat((features, scan), -1)

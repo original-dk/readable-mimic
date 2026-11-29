@@ -18,6 +18,8 @@ class EagerSimulation(Simulation):
 
 class MujocoSim:
     def __init__(self, robot, num_envs, device, settings):
+        if robot.terrain_scenes:
+            raise ValueError("Fixed per-clip terrain banks currently require the Genesis backend")
         settings = dict(settings)
         settings.pop("control_dt")
         settings.pop("decimation")

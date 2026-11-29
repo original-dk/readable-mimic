@@ -24,8 +24,10 @@ COMMAND_DIM = 63 + 27 + 3
 def attach_contact_inputs(motion, robot, config):
     if getattr(config, "policy_command", "motion") != "contact":
         return
-    if not robot.terrain_boxes:
+    if not robot.has_terrain:
         raise ValueError("Contact policy requires scene_path terrain")
+    scenes = dict(zip(robot.terrain_motion_names, robot.terrain_scenes))
+    selected_scenes = []
     targets, valid, flags, bodies = [], [], [], []
     for path, (start, end) in zip(motion.files, motion._clip_bounds):
         with np.load(path, allow_pickle=False) as archive:
@@ -33,7 +35,12 @@ def attach_contact_inputs(motion, robot, config):
             if metadata.get("contact_body_links") != list(CONTACT_BODIES):
                 raise ValueError(f"Regenerate contact labels with tools/label_contacts.py: {path}")
             saved_boxes = np.asarray(metadata.get("contact_terrain_boxes", []))
-            if saved_boxes.shape != np.asarray(robot.terrain_boxes).shape or not np.allclose(saved_boxes, robot.terrain_boxes):
+            if scenes:
+                saved_boxes = saved_boxes.reshape(-1, 10)
+            boxes = scenes[Path(path).name] if scenes else robot.terrain_boxes
+            selected_scenes.append(boxes)
+            expected = np.asarray(boxes).reshape(-1, 10) if scenes else np.asarray(boxes)
+            if saved_boxes.shape != expected.shape or not np.allclose(saved_boxes, expected):
                 raise ValueError(f"Contact labels do not match current terrain: {path}")
             # Normalize line endings so Windows-generated labels also load on Linux.
             robot_hash = hashlib.sha256(Path(robot.mjcf_path).read_text(encoding="utf-8").encode()).hexdigest()
@@ -52,6 +59,9 @@ def attach_contact_inputs(motion, robot, config):
     motion.height_scan_noise = config.height_scan_noise
     motion.lidar_settings = config.lidar
     motion.terrain_boxes = robot.terrain_boxes
+    if scenes:
+        from .terrain import TerrainBank
+        motion.terrain_bank = TerrainBank(motion, selected_scenes)
     motion.contact_targets = torch.tensor(np.concatenate(targets), device=motion.device, dtype=torch.float32)
     motion.contact_valid = torch.tensor(np.concatenate(valid), device=motion.device, dtype=torch.bool)
     motion.contact_flags = torch.tensor(np.concatenate(flags), device=motion.device, dtype=torch.float32)
@@ -61,9 +71,12 @@ def attach_contact_inputs(motion, robot, config):
     motion.ref_foot_contact = motion.contact_flags[:, :2].bool()
 
 
-def terrain_scan(state, motion, shape=(17, 11), terrain_map=None, terrain_pose=None, return_known=False):
+def terrain_scan(state, motion, shape=(17, 11), terrain_map=None, terrain_pose=None, return_known=False, frames=None):
     if motion.terrain_source == "geometry":
-        scan = height_scan(state, motion.terrain_boxes, shape)
+        bank = getattr(motion, "terrain_bank", None)
+        if bank is not None and frames is None:
+            raise ValueError("Multi-terrain scan requires reference frames")
+        scan = height_scan(state, motion.terrain_boxes if bank is None else bank.for_frames(frames), shape)
         if not return_known:
             return scan
         known = torch.ones_like(scan, dtype=torch.bool)
@@ -103,7 +116,7 @@ def contact_command(state, frames, motion, terrain_map=None, terrain_pose=None, 
     direction = delta / delta.norm(dim=-1, keepdim=True).clamp_min(.3)
     relative = world_to_yaw @ yaw_mat(motion.base_rotation(goal_frames))
     heading = torch.atan2(relative[..., 1, 0], relative[..., 0, 0]).unsqueeze(-1)
-    scan, known = terrain_scan(state, motion, (9, 7), terrain_map, terrain_pose, return_known=True)
+    scan, known = terrain_scan(state, motion, (9, 7), terrain_map, terrain_pose, return_known=True, frames=frames)
     if noisy:
         # Actor observation randomization only; critic/WM retain clean terrain inputs.
         amount = motion.height_scan_noise["uniform"]
@@ -130,7 +143,7 @@ def contact_critic_input(state, frames, xi, task, previous_target, last_action, 
     body_pos = m.contact_body_positions[frames]
     ref_body = mv3(yaw_mat(ref[1]).transpose(-1, -2).unsqueeze(-3), body_pos - ref[0].unsqueeze(-2))
     features = [observation, mv3(state[1].transpose(-1, -2), state[2]),
-                terrain_scan(state, m, terrain_map=terrain_map, terrain_pose=terrain_pose), ref_kinematics, ref_body.flatten(-2), m.contact_flags[frames], xi]
+                terrain_scan(state, m, terrain_map=terrain_map, terrain_pose=terrain_pose, frames=frames), ref_kinematics, ref_body.flatten(-2), m.contact_flags[frames], xi]
     if previous_target is not None:
         features.append(previous_target - state[4])
     return torch.cat(features, -1)

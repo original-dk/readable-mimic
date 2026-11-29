@@ -727,11 +727,61 @@ bundle 可选 locomotion、low-step、high-step、low-climb-76、high-climb-76�
 motion-matching 的 database *.bin 是另一种数据库格式，不通过此播放器加载。
 上游格式说明：https://github.com/amazon-far/php_parkour/blob/main/motion_matching/README.md
 
-当前完成的是运动学播放。接入本项目训练还需处理每条动作的配套场景、旋转地形查询与接触标注，
-不能仅将 config.stairs.json 的 motion_dir 替换为 PHP 目录。
-现有虚拟 LiDAR 后端只支持轴对齐地形，PHP 旋转地形播放暂不使用 --lidar。
+原始 PHP 目录不能直接替换 config.stairs.json 的 motion_dir；使用下方一键准备生成训练格式和地形绑定。
+现有虚拟 LiDAR 后端只支持轴对齐地形，PHP 多地形目前使用 geometry 输入，旋转地形播放暂不使用 --lidar。
 
-### PHP Parkour 离线轨迹修复
+### PHP Parkour 一键准备、播放和训练
+
+五个压缩包放到 `data/php_parkour/` 后，在项目根目录只需运行这一条（Linux 服务器）：
+
+```bash
+UV_PROJECT_ENVIRONMENT=.venv-retarget uv run --extra retarget python tools/prepare_php_parkour.py
+```
+
+自动完成解压 → 轨迹修复及重试 → 全变体穿透检查 → 独立碰撞检查 → 接触标注 →
+生成 `data/php_parkour_ready/` 和 `config.php_parkour.json` → 通过实际训练数据加载器检查 actor、WM、critic 输入。
+无需图形界面；CPU 并行数默认最多 8，可加 `--workers 4`。中断后重新执行同一条命令，复用已验证结果。
+
+准备完成后，直接播放或开始联合训练：
+
+```bash
+python tools/play_motion.py --php --loop
+UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis python -m readable_mimic.train --config config.php_parkour.json
+```
+
+有桌面的电脑也可以在准备命令末尾加 `--play`，完成后自动打开示例播放器。
+无桌面的服务器可用 `python tools/play_motion.py --php --headless` 验证播放路径。
+如果希望**从压缩包一直到启动训练都只执行一条命令**，直接运行：
+
+```bash
+UV_PROJECT_ENVIRONMENT=.venv-retarget uv run --extra retarget python tools/prepare_php_parkour.py --train
+```
+
+工具会在数据准备完成后自动切换到独立的 `.venv-genesis` 启动训练，保留当前终端日志。
+`--train` 和 `--play` 二选一；不带任何一个时，只准备好数据和训练配置。
+
+本版本保留全部 296 条 motion，使用已修复的地形变体 0；需复查的轨迹在 manifest/ready.json 中保留标记，
+不会静默删除。`data/php_parkour_ready/motions/` 中每条训练 motion 都有独立的配套 terrain NPY，
+可用 `--motion` 播放任意一条。当前本地结果有 14 条需复查，并不代表所有参考动作都已完全无穿透或动力学可行。
+
+Genesis 在一次构建中使用异构 box 槽位，把每条 motion 对应的地形分配给固定环境组；
+4096 环境重复覆盖这些组合，reset 在对应 motion 内采样起点。模型排名的 reset 也限制在各自 motion 内。
+actor、WM、critic 的扫描均查询该样本的地形；replay 根据已保存的 motion 帧恢复地形，WM 镜像增强同时镜像 box。
+训练接口及输入维度保持现有接触策略设计。准备流程已在 CPU 验证，4096 环境的 Genesis/CUDA 运行性能需在训练服务器验证。
+
+`config.php_parkour.json` 首次从楼梯配置生成；再次准备会保留其中的训练超参数，更新数据路径。
+`data/` 不随 Git 提交；服务器放好上述压缩包即可。若缺少 G1 XML/标准网格，一键工具会从项目原有数据源补齐
+（需要联网），已有可用模型则直接复用；不必手动复制本地生成的 ready 数据。
+当前多地形训练使用 Genesis + geometry。策略评估一次选择一条 motion，例如：
+
+```bash
+UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis python -m readable_mimic.evaluate --config config.php_parkour.json --checkpoint runs/php_parkour/last.pt --motions low-step__forward_walk0.5s_step0.5s_motion --terrain-source geometry --output-dir videos/php_parkour
+```
+
+<details>
+<summary>高级：手动分步修复、参数与报告说明</summary>
+
+### PHP Parkour 离线轨迹修复（手动）
 
 #### Linux 服务器准备
 
@@ -882,3 +932,6 @@ uv run --extra retarget python tools/play_motion.py --motion data/php_parkour_re
 指定 filter/limit 时写 `refinement_subset_report.json`，不覆盖全量汇总。
 分组处理后可用 `--summarize-only` 从逐 motion 报告重建全量汇总，并验证已有碰撞检查的输出文件哈希。
 旧接触标注会删除；接入多地形训练前，需要为最终轨迹和对应变体重新生成接触标注，不能直接用当前固定楼梯的标签。
+一键准备流程已经包含此标注步骤；手动修复结束后可以直接运行一键准备，复用修复结果并补齐训练数据。
+
+</details>

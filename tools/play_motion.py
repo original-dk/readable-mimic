@@ -197,7 +197,8 @@ def play(motion_path, mjcf_path, fps=None, loop=False, headless=False, lidar=Fal
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--motion", default=ROOT / "data/amass/candidates/CMU__106__106_27_stageii.csv")
+    parser.add_argument("--motion", default=None)
+    parser.add_argument("--php", action="store_true", help="Play the one-command prepared PHP example")
     parser.add_argument("--mjcf", "--scene", dest="mjcf", type=Path, default=ROOT / "data/g1_description/g1_29dof.xml")
     parser.add_argument("--fps", type=float, help="Override rate; CSV defaults to 30, NPZ uses metadata.fps")
     parser.add_argument("--loop", action="store_true")
@@ -211,6 +212,14 @@ def main():
     parser.add_argument("--terrain-file", type=Path, help="PHP terrain NPY; defaults to the paired *_terrain.npy")
     parser.add_argument("--terrain-variant", type=int, default=0, help="Shared terrain-scene variant index for all boxes")
     args = parser.parse_args()
+    if args.motion is None:
+        if args.php:
+            import json
+            config = ROOT / "config.php_parkour.json"
+            directory = json.loads(config.read_text(encoding="utf-8"))["motion_dir"] if config.exists() else "data/php_parkour_ready/motions"
+            args.motion = ROOT / directory / "low-step__forward_walk0.5s_step0.5s_motion.npz"
+        else:
+            args.motion = ROOT / "data/amass/candidates/CMU__106__106_27_stageii.csv"
     try:
         play(args.motion, args.mjcf, args.fps, args.loop, args.headless, args.lidar, {"rays": args.lidar_rays}, args.snapshot, args.snapshot_frame, args.terrain_file, args.terrain_variant)
     except KeyboardInterrupt:

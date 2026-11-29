@@ -161,9 +161,11 @@ class TrackingTask:
                 body_pos_w[..., self.feet, 2],
                 ref_body_state[0][..., self.feet, 2],
             )
-            if self.terrain_boxes:
+            bank = getattr(motion, "terrain_bank", None)
+            if self.terrain_boxes or bank is not None:
                 from .terrain import height_at
-                foot_height = foot_height - height_at(body_pos_w[..., self.feet, :2], self.terrain_boxes)
+                foot_height = foot_height - height_at(body_pos_w[..., self.feet, :2],
+                                                      self.terrain_boxes if bank is None else bank.for_frames(motion_frame_index))
             foot_contact_probability = torch.sigmoid((CONTACT_Z - foot_height) / 0.005)
             ref_foot_contact_labels = getattr(motion, "ref_foot_contact", None)
             ref_foot_contact = (

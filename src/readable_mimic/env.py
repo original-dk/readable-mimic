@@ -47,6 +47,9 @@ class TrackingEnv:
         self.simulation = create_simulation(
             robot, num_envs, device, simulation_settings, backend, genesis_settings
         )
+        self.scene_clip_ids = getattr(self.simulation, "scene_clip_ids", None)
+        if self.scene_clip_ids is not None and failure_reset_fraction:
+            raise ValueError("Fixed per-clip terrains require failure_reset_fraction=0; model-ranked resets are supported")
         self.default_joint_pos = torch.tensor(robot.default_joint_pos_list(), device=device)
         self.action_scale = torch.tensor(robot.action_scale_list(), device=device)
         self.joint_pos_offset_limits = joint_pos_offset_limits(robot, device)
@@ -93,10 +96,14 @@ class TrackingEnv:
     def state(self):
         return self.simulation.state()
 
-    def sample_motion_frames(self, num_samples):
+    def sample_motion_frames(self, num_samples, clips=None):
         if self.reset_sampler is not None:
-            return self.reset_sampler.sample(num_samples)
-        bin_indices = torch.randint(self.motion.num_bins, (num_samples,), device=self.device)
+            return self.reset_sampler.sample(num_samples) if clips is None else self.reset_sampler.sample(num_samples, clips=clips)
+        if clips is None:
+            bin_indices = torch.randint(self.motion.num_bins, (num_samples,), device=self.device)
+        else:
+            from .terrain import sample_clip_bins
+            bin_indices, _ = sample_clip_bins(self.motion, clips)
         clip_end = self.motion.clip_end[self.motion.bin_clip[bin_indices]]
         # A start still needs a following reference frame, even in a terminal-only bin.
         start_frames = torch.minimum(self.motion.bin_start[bin_indices], clip_end - 1)
@@ -109,11 +116,16 @@ class TrackingEnv:
         num_resets = len(env_indices)
         reset_config = self.robot_description.domain_randomization
         if motion_frames is None:
-            motion_frames = self.sample_motion_frames(num_resets)
+            clips = None if self.scene_clip_ids is None else self.scene_clip_ids[env_indices]
+            motion_frames = self.sample_motion_frames(num_resets, clips)
             if self.failure_reset is not None:
                 motion_frames = self.failure_reset.choose(env_indices, motion_frames)
         elif self.failure_reset is not None:
             self.failure_reset.target_bin[env_indices] = -1
+        if self.scene_clip_ids is not None:
+            actual = torch.searchsorted(self.motion.clip_end, motion_frames.contiguous())
+            if not torch.equal(actual, self.scene_clip_ids[env_indices]):
+                raise ValueError("Reset motion does not match this environment's fixed terrain")
         base_pos_w, base_rot_mat_w, base_lin_vel_w, base_ang_vel_w, joint_pos, joint_vel = (
             values.clone() for values in self.motion.ref_state(motion_frames)
         )

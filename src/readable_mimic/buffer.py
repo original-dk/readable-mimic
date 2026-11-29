@@ -83,6 +83,7 @@ class ReplayBuffer:
                 "last_action",
                 "xi",
                 "transition_cut",
+                "motion_frame_index",
             )
         }
         if "previous_target" in self.data:

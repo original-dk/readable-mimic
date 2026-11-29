@@ -160,6 +160,8 @@ class ReferenceMotion:
                     )
                 seen_files.add(identity)
                 names[name] = filename
+                if os.name == "nt" and len(os.path.abspath(filename)) >= 248 and not filename.startswith("\\\\?\\"):
+                    filename = "\\\\?\\" + os.path.abspath(filename)
                 files.append(filename)
         return files
 

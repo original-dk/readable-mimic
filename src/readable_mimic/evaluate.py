@@ -370,6 +370,14 @@ def main(argv=None):
     kinematics = Kinematics(robot, config.device)
     motion_dir = arguments.motion_dir if arguments.motion_dir is not None else config.motion_dir
     motion = load_evaluation_motion(motion_dir, robot, kinematics, config.device, arguments.motions)
+    if robot.terrain_scenes:
+        if arguments.terrain_source == "lidar":
+            raise ValueError("PHP rotated-box evaluation currently requires --terrain-source geometry")
+        if len(motion.files) != 1:
+            raise ValueError("Evaluate PHP terrain policies one motion at a time with --motions <prepared motion name>")
+        scene = dict(zip(robot.terrain_motion_names, robot.terrain_scenes))[Path(motion.files[0]).name]
+        robot = replace(robot, terrain_boxes=scene, terrain_scenes=(scene,),
+                        terrain_motion_names=(Path(motion.files[0]).name,))
     from .contact_inputs import attach_contact_inputs
     config.policy_command = actor_config.get("policy_command", "motion")
     config.contact_goal_lookahead_s = actor_config.get("contact_goal_lookahead_s", 1.0)
