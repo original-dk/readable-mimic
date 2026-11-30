@@ -988,3 +988,18 @@ UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis python -m readable_m
 完成全部阶段记为 success，基座竖直方向余弦低于 `min_upright`（默认 0.5）记为 fall，
 超过时限记为 timeout。结果 JSON 记录阶段完成比例、各阶段到达时间、总用时及最终位置。
 任务持续运行到成功、跌倒或超时，阶段由达成条件驱动。该入口使用名义 PD 参数和 5 ms 物理步，策略每 20 ms 执行。
+
+独立接触策略的台阶泛化批量评估可运行：
+
+```bash
+UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis python tools/evaluate_contact_generalization.py --checkpoint runs/php_parkour_compile_actor/last.pt --output-dir outputs/contact_generalization
+```
+
+默认对平地、8 cm、16 cm 台阶分别运行 geometry 和 LiDAR，共六组，单组最多 40 秒。
+添加 `--viewer` 可逐组观看窗口，`--heights 0,0.05,0.1,0.15` 可指定高度，
+`--terrain-source geometry` 或 `lidar` 可单独运行一种输入。输出目录包含生成的任务、逐组结果和 `summary.json`。
+每组九个阶段，由站稳、交替迈步、上台阶和下台阶组成，阶段按目标达成切换。
+目标为手工设计的脚踝位置，使用 2.5 cm 距离容差；成功只表示该几何目标序列和导航目标完成，
+需要结合窗口观察支撑和运动质量。平地基线也失败时，先检查接触指令序列与策略训练分布的匹配。
+高度组是独立构造的地形，是否严格未见需要结合训练数据范围判断。一次确定性运行给出任务完成结果，
+不提供随机重复实验意义上的成功率。
