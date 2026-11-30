@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,6 +22,15 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
     values.setdefault("grad_optimization", {})
     values.setdefault("scene_path", None)
     values.setdefault("terrain_manifest", None)
+    atlas = values.get("geometry_heightmap", {})
+    if not isinstance(atlas, dict):
+        raise ValueError("geometry_heightmap must be an object")
+    atlas = {"enabled": False, "resolution": .01, "max_cells": 64_000_000, **atlas}
+    if (set(atlas) != {"enabled", "resolution", "max_cells"} or not isinstance(atlas["enabled"], bool)
+            or not math.isfinite(atlas["resolution"]) or atlas["resolution"] <= 0
+            or type(atlas["max_cells"]) is not int or atlas["max_cells"] < 1):
+        raise ValueError("Invalid geometry_heightmap enabled/resolution/max_cells")
+    values["geometry_heightmap"] = atlas
     values.setdefault("policy_command", "motion")
     values.setdefault("lidar", {})
     values.setdefault("terrain_source", "geometry" if values["policy_command"] == "contact" else "none")
@@ -69,6 +79,7 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
             "num_threads",
             "motion_dir",
             "terrain_manifest",
+            "geometry_heightmap",
             "scene_path",
             "terrain_source",
             "height_scan_noise",
@@ -103,7 +114,6 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
         raise ValueError("Multi-terrain manifests currently require contact policies, geometry scans and Genesis")
     if values["policy_command"] == "contact":
         noise = values["height_scan_noise"]
-        import math
         required = {"uniform", "episode_bias"}
         if not required <= set(noise) or set(noise) - required - {"unknown_fraction", "unknown_probability"} or any(not math.isfinite(noise[k]) or noise[k] < 0 for k in required):
             raise ValueError("height_scan_noise requires nonnegative finite uniform and episode_bias")

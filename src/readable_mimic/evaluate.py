@@ -397,6 +397,7 @@ def main(argv=None):
     config.lidar = actor_config.get("lidar", {})
     config.terrain_source = arguments.terrain_source or actor_config.get("terrain_source", "geometry")
     config.height_scan_noise = actor_config.get("height_scan_noise", {"uniform": .1, "episode_bias": .05})
+    config.geometry_heightmap = actor_config.get("geometry_heightmap", {"enabled": False})
     attach_contact_inputs(motion, robot, config, archives=contact_archives)
     history_length, command_frames = (actor_config["hist"], actor_config["goal_frames"])
     actor = Actor(

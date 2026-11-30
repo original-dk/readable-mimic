@@ -179,16 +179,39 @@ def mirror_boxes(boxes):
 class TerrainBank:
     """Each reference clip uniquely identifies its fixed terrain, including replay samples."""
 
-    def __init__(self, motion, scenes):
+    def __init__(self, motion, scenes, raster_config=None):
+        from .heightmap import StaticHeightMaps
+
         self.clip_end = motion.clip_end
         width = max(1, max(map(len, scenes)))
         self.boxes = torch.zeros(len(scenes), width, 10, device=motion.device)
         for i, scene in enumerate(scenes):
             if scene:
-                self.boxes[i, : len(scene)] = torch.tensor(scene, device=motion.device)
+                self.boxes[i, : len(scene)] = torch.tensor(StaticHeightMaps.canonical_boxes(scene), device=motion.device)
+        self.raster = None
+        if raster_config and raster_config.get("enabled", False):
+            self.raster = StaticHeightMaps(scenes, motion.device, raster_config.get("resolution", .01),
+                                           raster_config.get("max_cells", 64_000_000))
 
     def for_frames(self, frames):
         return self.boxes[torch.searchsorted(self.clip_end, frames.contiguous())]
+
+    def context_for_frames(self, frames):
+        return (torch.searchsorted(self.clip_end, frames.contiguous()) if self.raster is not None
+                else self.for_frames(frames))
+
+    def mirror_context(self, context):
+        return -context - 1 if self.raster is not None else mirror_boxes(context)
+
+    def scan(self, state, frames, shape=(17, 11)):
+        if self.raster is not None:
+            return self.raster.scan(state, self.context_for_frames(frames), shape)
+        return height_scan(state, self.for_frames(frames), shape)
+
+    def height_at(self, xy, frames):
+        if self.raster is not None:
+            return self.raster.height_at(xy, self.context_for_frames(frames))
+        return height_at(xy, self.for_frames(frames))
 
 
 def sample_clip_bins(motion, clips, bins=None):

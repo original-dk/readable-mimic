@@ -204,5 +204,10 @@
     ],
     "unknown_probability": 0.5
   },
-  "terrain_manifest": "data/php_parkour_ready/terrain_manifest.json"
+  "terrain_manifest": "data/php_parkour_ready/terrain_manifest.json",
+  "geometry_heightmap": {
+    "enabled": true,
+    "resolution": 0.01,
+    "max_cells": 64000000
+  }
 }

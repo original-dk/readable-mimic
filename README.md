@@ -947,3 +947,24 @@ uv run --extra retarget python tools/play_motion.py --motion data/php_parkour_re
 一键准备流程已经包含此标注步骤；手动修复结束后可以直接运行一键准备，复用修复结果并补齐训练数据。
 
 </details>
+
+### 静态地形高度图加速
+
+`config.php_parkour.json` 已开启静态地形栅格化，无需重新准备 motion：
+
+```json
+"geometry_heightmap": {
+  "enabled": true,
+  "resolution": 0.01,
+  "max_cells": 64000000
+}
+```
+
+初始化时将固定 box 生成世界坐标高度图；几何模式下 actor、critic、WM 和足部奖励按场景索引查图。
+WM 每次按预测位姿重新采样，镜像增强使用镜像坐标查询原图。物理碰撞仍使用原 box，网络输入维度不变。
+当前 296 个场景去重为 247 张图，默认分辨率下高度数据约占 127.5 MiB；`max_cells` 限制总格点数，超限时会报错。
+
+查询采用最近格点，不做会产生台阶斜坡的双线性插值。1 cm 分辨率的水平采样位置偏差最大约 7.1 mm，
+台阶边缘附近可能因此选到另一侧高度；需要对照精确几何时设置 `enabled: false`。
+图外使用已知地面高度 0，不编码为 LiDAR 未知区域。本配置只作用于几何扫描，LiDAR 建图路径保持独立。
+新训练配置随 checkpoint 保存；评估旧 checkpoint 缺少此配置时继续使用原解析几何查询。

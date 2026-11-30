@@ -61,9 +61,10 @@ def attach_contact_inputs(motion, robot, config, archives=None):
     motion.height_scan_noise = config.height_scan_noise
     motion.lidar_settings = config.lidar
     motion.terrain_boxes = robot.terrain_boxes
-    if scenes:
+    raster_config = getattr(config, "geometry_heightmap", {})
+    if scenes or (motion.terrain_source == "geometry" and raster_config.get("enabled", False)):
         from .terrain import TerrainBank
-        motion.terrain_bank = TerrainBank(motion, selected_scenes)
+        motion.terrain_bank = TerrainBank(motion, selected_scenes, raster_config)
     motion.contact_targets = torch.tensor(np.concatenate(targets), device=motion.device, dtype=torch.float32)
     motion.contact_valid = torch.tensor(np.concatenate(valid), device=motion.device, dtype=torch.bool)
     motion.contact_flags = torch.tensor(np.concatenate(flags), device=motion.device, dtype=torch.float32)
@@ -78,7 +79,7 @@ def terrain_scan(state, motion, shape=(17, 11), terrain_map=None, terrain_pose=N
         bank = getattr(motion, "terrain_bank", None)
         if bank is not None and frames is None:
             raise ValueError("Multi-terrain scan requires reference frames")
-        scan = height_scan(state, motion.terrain_boxes if bank is None else bank.for_frames(frames), shape)
+        scan = height_scan(state, motion.terrain_boxes, shape) if bank is None else bank.scan(state, frames, shape)
         if not return_known:
             return scan
         known = torch.ones_like(scan, dtype=torch.bool)

@@ -79,7 +79,8 @@ class Trainer:
             self.xi_dim,
             use_last_action=self.robot.has_action_delay,
             scene_conditioned=self.robot.has_terrain,
-            terrain_batched=bool(self.robot.terrain_scenes),
+            terrain_batched=hasattr(self.motion, "terrain_bank"),
+            terrain_lookup=self.motion.terrain_bank.raster if hasattr(self.motion, "terrain_bank") else None,
             terrain_boxes=self.robot.terrain_boxes,
             lidar_conditioned=config.policy_command == "contact" and config.terrain_source == "lidar",
             hidden_dims=self.widths(config.wm_hidden),
@@ -257,7 +258,7 @@ class Trainer:
                 self.xi_center,
                 self.xi_scale,
                 previous_target=transition.get("previous_target"),
-                terrain_map=(self.motion.terrain_bank.for_frames(transition["motion_frame_index"])
+                terrain_map=(self.motion.terrain_bank.context_for_frames(transition["motion_frame_index"])
                              if hasattr(self.motion, "terrain_bank") else transition.get("terrain_map")),
                 terrain_pose=transition.get("terrain_pose"),
             )

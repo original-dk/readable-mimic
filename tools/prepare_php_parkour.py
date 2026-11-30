@@ -197,6 +197,7 @@ def validate_training_inputs(config, robot):
         hidden_dims=(8,),
         scene_conditioned=True,
         terrain_batched=True,
+        terrain_lookup=motion.terrain_bank.raster,
     )
     dynamics = world_model.inputs(
         state,
@@ -204,7 +205,7 @@ def validate_training_inputs(config, robot):
         action,
         xi,
         state[4] if robot.has_action_delay else None,
-        motion.terrain_bank.for_frames(frames),
+        motion.terrain_bank.context_for_frames(frames),
     )
     for name, values in (("actor command", command), ("critic", critic), ("world model", dynamics)):
         if not torch.isfinite(values).all():
@@ -304,6 +305,7 @@ def main():
     )
     if not config_exists:
         config.update(log_dir="runs/php_parkour", resume=None, failure_reset_fraction=0.0)
+    config.setdefault("geometry_heightmap", {"enabled": True, "resolution": .01, "max_cells": 64_000_000})
     # Drop the Windows extended-path prefix by storing portable paths relative to the repo root.
     for key in ("motion_dir", "terrain_manifest"):
         config[key] = config[key].replace("\\", "/")

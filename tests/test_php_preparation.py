@@ -32,8 +32,8 @@ def preparation_module():
         sys.path.pop(0)
 
 
-@pytest.fixture
-def terrain_trainer(tmp_path):
+@pytest.fixture(params=[False, True], ids=["boxes", "heightmap"])
+def terrain_trainer(tmp_path, request):
     tool = preparation_module()
     robot = get_robot("g1")
     if not Path(robot.mjcf_path).exists():
@@ -73,6 +73,7 @@ def terrain_trainer(tmp_path):
     config.scene_path = None
     config.terrain_manifest = str(manifest)
     config.device = "cpu"
+    config.geometry_heightmap = {"enabled": request.param, "resolution": .01, "max_cells": 100_000}
     config.num_envs = 4
     config.buffer_steps = 32
     config.warmup_steps = 8
@@ -131,9 +132,9 @@ def test_joint_training_updates_use_matching_terrain_after_replay_and_mirror(ter
         )
     windows = trainer.buffer.sample_windows(4)
     assert "motion_frame_index" in windows
-    windows["terrain_map"] = motion.terrain_bank.for_frames(windows["motion_frame_index"])
+    windows["terrain_map"] = motion.terrain_bank.context_for_frames(windows["motion_frame_index"])
     mirrored = trainer.updates.mirror_windows(windows, 2)
-    torch.testing.assert_close(mirrored["terrain_map"][:2], mirror_boxes(windows["terrain_map"][:2]))
+    torch.testing.assert_close(mirrored["terrain_map"][:2], motion.terrain_bank.mirror_context(windows["terrain_map"][:2]))
     for value in (
         *trainer.updates.update_world_model(),
         *trainer.updates.update_actor(),
