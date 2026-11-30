@@ -50,6 +50,8 @@ def main():
         task_path = args.output_dir / f"step_{height:g}.task.json"
         task_path.write_text(json.dumps(make_task(template, height), indent=2))
         for source in sources:
+            terrain_name = "flat ground" if height == 0 else f"step {height * 100:g} cm"
+            print(f"Evaluating {terrain_name}, source={source}, task={task_path}", flush=True)
             result_path = args.output_dir / f"step_{height:g}.{source}.json"
             invocation = [sys.executable, "-m", "readable_mimic.evaluate_contact", "--checkpoint", args.checkpoint,
                           "--task", str(task_path), "--terrain-source", source, "--duration", str(args.duration),

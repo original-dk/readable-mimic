@@ -73,8 +73,12 @@ def main():
     boxes = tuple(tuple(box) for box in task.get("boxes", []))
     robot = replace(robot, terrain_boxes=boxes)
     spec = mujoco.MjSpec.from_file(robot.mjcf_path)
-    spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_PLANE, size=[100, 100, .1])
+    spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_PLANE, size=[100, 100, .1],
+                            rgba=[.22, .27, .32, 1])
+    spec.worldbody.add_light(pos=[0, -3, 5], dir=[0, .5, -1])
     add_boxes(spec, boxes)
+    for index in range(len(boxes)):
+        spec.geom(f"stair_{index}").rgba = [.7, .48, .22, 1]
     for name in robot.joint_names:
         spec.joint(name).armature = robot.joint_armature[name]
         spec.add_actuator(name="motor_" + name, target=name, trntype=mujoco.mjtTrn.mjTRN_JOINT,
@@ -117,6 +121,12 @@ def main():
     if not args.headless:
         from mujoco import viewer as mjviewer
         viewer = mjviewer.launch_passive(model, data)
+        with viewer.lock():
+            viewer.cam.lookat[:] = [.6, 0, .45]
+            viewer.cam.distance = 3.
+            viewer.cam.azimuth = 135.
+            viewer.cam.elevation = -25.
+        viewer.sync()
     index, held = 0, 0.
     result = "timeout"
     reached = []
