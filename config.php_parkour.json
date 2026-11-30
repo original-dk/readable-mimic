@@ -56,7 +56,7 @@
   "log_every": 50,
   "profile_speed": true,
   "compile_world_model": true,
-  "compile_actor": false,
+  "compile_actor": true,
   "allow_tf32": true,
   "motion_dir": "data/php_parkour_ready/motions",
   "log_dir": "runs/php_parkour",
