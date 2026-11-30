@@ -10,6 +10,39 @@ from readable_mimic.deployment.lidar import NativeLidar, draw_lidar
 from readable_mimic.buffer import ReplayBuffer
 
 
+def test_rotated_php_boxes_match_mujoco_first_hits():
+    from readable_mimic.terrain import add_boxes
+
+    sensor = HeadLidar.__new__(HeadLidar)
+    sensor.device = "cpu"
+    sensor.config = LidarConfig(rays=256)
+    angle = .63
+    boxes = ((1., .2, .6, np.cos(angle / 2), 0., 0., np.sin(angle / 2), 1., .4, 1.2),
+             (2., 0., .5, 1., 0., 0., 0., .3, 1., 1.))
+    sensor.boxes = boxes
+    generator = torch.Generator().manual_seed(7)
+    directions = torch.randn(256, 3, generator=generator)
+    sensor.directions = directions / directions.norm(dim=-1, keepdim=True)
+    spec = mujoco.MjSpec()
+    spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_PLANE, size=[10, 10, .1])
+    add_boxes(spec, boxes)
+    model = spec.compile()
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    # Includes a point inside the first box and a point above both boxes.
+    origins = torch.tensor([[0., 0., 1.], [1., .2, .6], [1., .2, 2.]])
+    _, points, hit = sensor.cast_pose(origins, torch.eye(3).expand(3, -1, -1))
+    for batch, origin in enumerate(origins):
+        for index, direction in enumerate(sensor.directions):
+            distance = mujoco.mj_ray(model, data, origin.double().numpy(), direction.double().numpy(),
+                                     None, 1, -1, np.array([-1], dtype=np.int32))
+            expected = sensor.config.range_min <= distance <= sensor.config.range_max
+            assert bool(hit[batch, index]) == expected
+            if expected:
+                np.testing.assert_allclose(points[batch, index].numpy(),
+                                           origin.numpy() + distance * direction.numpy(), atol=2e-5)
+
+
 def test_nearest_surface_blocks_farther_object(stairs_trainer):
     t = stairs_trainer
     sensor = HeadLidar(t.robot, t.kinematics, LidarConfig(rays=3), "cpu")

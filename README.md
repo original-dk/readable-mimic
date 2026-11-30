@@ -783,6 +783,10 @@ UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis python -m readable_m
 不会覆盖准备好的训练文件，也不会重新 IK 或修改参考 motion。显式指定变体时输出文件带
 `.variant1.geometry` 等后缀，避免覆盖默认结果；不指定参数时仍使用准备好的变体 0 和接触标注。
 
+将 `--terrain-source geometry` 换成 `--terrain-source lidar`，可用头部模拟雷达评估同一场景，
+也可与 `--terrain-variant` 同用。雷达支持 PHP 的旋转 box，以首次命中点云累积高度图；
+不会直接读取完整地形高度补齐不可见区域。接触目标仍来自参考标注，LiDAR 只替换局部高度感知。
+
 当前训练只使用变体 0，因此其他变体属于**已知动作上的地形泛化评估**，并非新动作或完整 planner 的泛化测试。
 接触目标仍由参考轨迹和新地形几何提供，属于给定参考接触指令的 tracker 测试。
 显式指定变体时，日志及结果 JSON 的 `terrain_evaluation` 记录变体、标注来源和参考轨迹在新场景中的穿透统计。

@@ -1,6 +1,6 @@
 """Head-mounted simulated LiDAR and causal point-cloud elevation mapping.
 
-Static plane/axis-aligned boxes are raycast with first-hit occlusion. This is a
+Static plane/oriented boxes are raycast with first-hit occlusion. This is a
 geometric mapping baseline, not ACP's trained neural denoiser or DLIO. Simulator
 poses provide odometry. Robot self-occlusion is not modeled by this backend.
 """
@@ -11,7 +11,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .rotations import yaw_mat, mv3, mm3, axis_angle_to_mat
+from .rotations import yaw_mat, mv3, mm3, axis_angle_to_mat, quat_to_mat
 
 SCAN_SHAPE = (17, 11)
 MAP_SIZE = 17 * 11
@@ -90,8 +90,18 @@ class HeadLidar:
     @boxes.setter
     def boxes(self, boxes):
         self._boxes = tuple(boxes)
-        self.box_tensors = tuple((torch.tensor(box[:3], device=self.device, dtype=torch.float32),
-                                  torch.tensor(box[3:], device=self.device, dtype=torch.float32)) for box in boxes)
+        tensors = []
+        for box in self._boxes:
+            values = torch.tensor(box, device=self.device, dtype=torch.float32)
+            if len(box) == 6:
+                half, rotation = values[3:], torch.eye(3, device=self.device)
+            elif len(box) == 10:
+                half = values[7:] / 2
+                rotation = quat_to_mat(values[3:7] / values[3:7].norm())
+            else:
+                raise ValueError("LiDAR boxes require xyz+half-size or xyz+wxyz+full-size")
+            tensors.append((values[:3], half, rotation))
+        self.box_tensors = tuple(tensors)
 
     def pose(self, state):
         # Only the base-to-mount chain matters. Arms/legs and velocities are unnecessary.
@@ -116,13 +126,16 @@ class HeadLidar:
         dz = direction[..., 2]
         ground_distance = -start[..., 2] / torch.where(dz.abs() > 1e-8, dz, torch.ones_like(dz))
         distance = torch.where((dz < -1e-8) & (ground_distance >= 0), ground_distance, torch.inf)
-        parallel = direction.abs() < 1e-8
-        safe_direction = torch.where(parallel, torch.ones_like(direction), direction)
-        for center, half in self.box_tensors:
-            a, b = (center - half - start) / safe_direction, (center + half - start) / safe_direction
+        for center, half, box_rotation in self.box_tensors:
+            # Rigidly transform rays into the box frame; ray distance is unchanged.
+            local_start = (start - center) @ box_rotation
+            local_direction = direction @ box_rotation
+            parallel = local_direction.abs() < 1e-8
+            safe_direction = torch.where(parallel, torch.ones_like(local_direction), local_direction)
+            a, b = (-half - local_start) / safe_direction, (half - local_start) / safe_direction
             near = torch.where(parallel, -torch.inf, torch.minimum(a, b)).amax(-1)
             far = torch.where(parallel, torch.inf, torch.maximum(a, b)).amin(-1)
-            outside = (parallel & ((start < center - half) | (start > center + half))).any(-1)
+            outside = (parallel & ((local_start < -half) | (local_start > half))).any(-1)
             candidate = torch.where(near >= 0, near, far)
             valid = ~outside & (far >= near.clamp_min(0)) & (candidate >= 0)
             distance = torch.minimum(distance, torch.where(valid, candidate, torch.inf))

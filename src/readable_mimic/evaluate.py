@@ -383,9 +383,6 @@ def main(argv=None):
     kinematics = Kinematics(robot, config.device)
     motion_dir = arguments.motion_dir if arguments.motion_dir is not None else config.motion_dir
     motion = load_evaluation_motion(motion_dir, robot, kinematics, config.device, arguments.motions)
-    if robot.terrain_scenes:
-        if arguments.terrain_source == "lidar":
-            raise ValueError("PHP rotated-box evaluation currently requires --terrain-source geometry")
     from .evaluation_terrain import prepare_evaluation_terrain
     robot, contact_archives, terrain_evaluation = prepare_evaluation_terrain(motion, robot, arguments.terrain_variant)
     motion.terrain_evaluation = terrain_evaluation
