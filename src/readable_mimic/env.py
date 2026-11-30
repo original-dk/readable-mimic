@@ -122,6 +122,8 @@ class TrackingEnv:
                 motion_frames = self.failure_reset.choose(env_indices, motion_frames)
         elif self.failure_reset is not None:
             self.failure_reset.target_bin[env_indices] = -1
+        if not self.evaluation:
+            motion_frames = self.motion.select_start_frames(motion_frames)
         if self.scene_clip_ids is not None:
             actual = torch.searchsorted(self.motion.clip_end, motion_frames.contiguous())
             if not torch.equal(actual, self.scene_clip_ids[env_indices]):

@@ -950,4 +950,18 @@ uv run --extra retarget python tools/play_motion.py --motion data/php_parkour_re
 旧接触标注会删除；接入多地形训练前，需要为最终轨迹和对应变体重新生成接触标注，不能直接用当前固定楼梯的标签。
 一键准备流程已经包含此标注步骤；手动修复结束后可以直接运行一键准备，复用修复结果并补齐训练数据。
 
+PHP 配置通过 `self_collision_reset` 排除自穿透帧前后各 50 个训练帧（50 Hz，各 1 秒，包含边界）：
+
+```json
+"self_collision_reset": {"enabled": true, "threshold_mm": 1.0, "margin_frames": 50}
+```
+
+实际重置时统一调用 `ReferenceMotion.select_start_frames(candidates)`：合法候选保持原样，非法候选
+优先在原 bin 中随机选择合法帧；整个 bin 都非法时，在同一 motion 中选择，不会串到其他地形。
+普通采样、模型排序和失败采样仍负责提出候选，不各自实现自碰撞过滤。模型排序启用时保留其末尾预留长度。
+actor 的 replay 想象起点和 WM 数据采样不受此功能限制，motion 轨迹也不截断；评估显式起点保持原样。
+第一次启动使用项目 MJCF 和 MuJoCo 检查源姿态（不等于 Genesis 过滤完全复现），
+结果按源姿态、fps、机器人 XML 和阈值缓存到 motion 目录的 `.self_collision_cache`；后续启动复用。
+若某条动作没有合法起点则报错。DR 扰动后的姿态不保证无碰撞；关闭 `enabled` 即恢复原候选起点。
+
 </details>

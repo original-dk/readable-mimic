@@ -105,6 +105,11 @@ class ReferenceMotion:
         self.bin_start = torch.tensor(bin_start, device=device)
         self.num_bins = len(bin_start)
 
+    def select_start_frames(self, candidates):
+        """Resolve reference reset candidates; sampling strategies need no filtering logic."""
+        selector = getattr(self, "_start_selector", None)
+        return candidates if selector is None else selector(candidates)
+
     def top_failure_bins(self, failure_counts):
         counts = failure_counts.cpu().numpy()
         ranked = []

@@ -21,6 +21,8 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
     values.setdefault("grad_optimization", {})
     values.setdefault("scene_path", None)
     values.setdefault("terrain_manifest", None)
+    values["self_collision_reset"] = {"enabled": False, "threshold_mm": 1.0, "margin_frames": 50,
+                                      **values.get("self_collision_reset", {})}
     values.setdefault("policy_command", "motion")
     values.setdefault("lidar", {})
     values.setdefault("terrain_source", "geometry" if values["policy_command"] == "contact" else "none")
@@ -69,6 +71,7 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
             "num_threads",
             "motion_dir",
             "terrain_manifest",
+            "self_collision_reset",
             "scene_path",
             "terrain_source",
             "height_scan_noise",
