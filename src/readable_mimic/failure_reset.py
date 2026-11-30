@@ -27,6 +27,8 @@ class FailureReset:
         self.reachable = (self.start_frame < first_tested_frame) & (
             self.bin_end - self.start_frame <= max_episode_steps
         )
+        if hasattr(motion, "legal_start_mask"):
+            self.reachable &= motion.legal_start_mask[self.start_frame]
         self.stats = torch.zeros(5, dtype=torch.long, device=motion.device)
 
     def choose(self, env_indices, uniform_frames):

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,6 +22,17 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
     values.setdefault("grad_optimization", {})
     values.setdefault("scene_path", None)
     values.setdefault("terrain_manifest", None)
+    if not isinstance(values.get("self_collision_reset", {}), dict):
+        raise ValueError("self_collision_reset must be an object")
+    values["self_collision_reset"] = {"enabled": False, "threshold_mm": 1.0, "margin_frames": 50,
+                                      **values.get("self_collision_reset", {})}
+    collision_reset = values["self_collision_reset"]
+    if (set(collision_reset) != {"enabled", "threshold_mm", "margin_frames"}
+            or type(collision_reset["enabled"]) is not bool
+            or not isinstance(collision_reset["threshold_mm"], (int, float))
+            or not math.isfinite(collision_reset["threshold_mm"]) or collision_reset["threshold_mm"] < 0
+            or type(collision_reset["margin_frames"]) is not int or collision_reset["margin_frames"] < 0):
+        raise ValueError("Invalid self_collision_reset enabled/threshold_mm/margin_frames")
     values.setdefault("policy_command", "motion")
     values.setdefault("lidar", {})
     values.setdefault("terrain_source", "geometry" if values["policy_command"] == "contact" else "none")
@@ -69,6 +81,7 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
             "num_threads",
             "motion_dir",
             "terrain_manifest",
+            "self_collision_reset",
             "scene_path",
             "terrain_source",
             "height_scan_noise",
@@ -103,7 +116,6 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
         raise ValueError("Multi-terrain manifests currently require contact policies, geometry scans and Genesis")
     if values["policy_command"] == "contact":
         noise = values["height_scan_noise"]
-        import math
         required = {"uniform", "episode_bias"}
         if not required <= set(noise) or set(noise) - required - {"unknown_fraction", "unknown_probability"} or any(not math.isfinite(noise[k]) or noise[k] < 0 for k in required):
             raise ValueError("height_scan_noise requires nonnegative finite uniform and episode_bias")

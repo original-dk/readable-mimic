@@ -950,4 +950,35 @@ uv run --extra retarget python tools/play_motion.py --motion data/php_parkour_re
 旧接触标注会删除；接入多地形训练前，需要为最终轨迹和对应变体重新生成接触标注，不能直接用当前固定楼梯的标签。
 一键准备流程已经包含此标注步骤；手动修复结束后可以直接运行一键准备，复用修复结果并补齐训练数据。
 
+检查修复后的参考动作是否存在自穿透（只读，不做修复）：
+
+```bash
+uv run --extra retarget python tools/check_motion_self_collision.py --motion-dir data/php_parkour_refined --report outputs/php_self_collision.json --workers 4
+```
+
+默认统计穿透超过 1 mm 的帧，`--threshold-mm 5` 可改为 5 mm。报告包含每条动作的碰撞帧、
+零起始帧号、对应时间、身体对及穿透深度；帧号按文件原始 fps，不额外重采样。
+也可将目录换成 `data/php_parkour_ready/motions` 检查训练文件。检测使用项目 MJCF 的 MuJoCo 碰撞体、
+掩码及默认父子/焊接过滤，不加地形、不推进动力学，不等于 Genesis 接触对的完全复现。
+原修复工具的地形穿透检查不代表已通过自碰撞检查。
+
+PHP 训练配置默认启用起点排除：
+
+```json
+"self_collision_reset": {
+  "enabled": true,
+  "threshold_mm": 1.0,
+  "margin_frames": 50
+}
+```
+
+参考自穿透超过 1 mm 的帧，以及前后各 50 个训练帧（50 Hz，各 1 秒，包含边界）不作为起点。
+普通重置、模型排序重置、失败重置和 actor 的 replay 想象起点均遵守同一限制；排序时也只评估合法起点。
+motion 本身不截断、不删除，轨迹运行期间仍可能进入排除区间；DR 扰动后的姿态也不保证无自碰撞。
+首次训练启动检测全部源帧，结果缓存在 motion 目录下 `.self_collision_cache`，不需要手动搬运审计报告。
+缓存按机器人 XML、源姿态、fps 和阈值校验；修改 margin 无需重新做碰撞检测。
+源事件通过时间对应到 50 Hz，非整数映射时保守排除两侧训练帧，再加前后 margin。
+该检测沿用上述 MuJoCo 过滤。若某条动作没有合法起点（或模型排序的末尾预留导致无合法起点），启动时明确报错。
+评估仍允许显式指定任意 `--start-frame`；设 `enabled: false` 可恢复原训练起点采样。
+
 </details>

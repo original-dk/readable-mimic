@@ -1,5 +1,10 @@
 {
   "robot": "g1",
+  "self_collision_reset": {
+    "enabled": true,
+    "threshold_mm": 1.0,
+    "margin_frames": 50
+  },
   "simulator": "genesis",
   "genesis": {
     "enable_self_collision": false,
