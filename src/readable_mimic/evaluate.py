@@ -38,6 +38,8 @@ def parse_args(argv=None):
     parser.add_argument("--scan-diagnostics", action="store_true",
                         help="Report initial scan coverage, normalized inputs and diagnostic-only counterfactual actions.")
     parser.add_argument("--motion-dir", help="Override the reference motion directory in the config.")
+    parser.add_argument("--terrain-variant", type=int, default=None,
+                        help="PHP paired terrain variant (0-9); relabel reference contacts without modifying training data.")
     parser.add_argument("--motions", default="all", help="Exact clip names separated by | (quote the list).")
     parser.add_argument("--duration", type=float, default=30.0, help="Playback seconds per selected clip.")
     parser.add_argument(
@@ -57,6 +59,8 @@ def parse_args(argv=None):
         arguments = parser.parse_args(argv)
     if not math.isfinite(arguments.duration) or arguments.duration <= 0:
         parser.error("--duration must be finite and positive")
+    if arguments.terrain_variant is not None and arguments.terrain_variant < 0:
+        parser.error("--terrain-variant must be nonnegative")
     return arguments
 
 
@@ -311,6 +315,7 @@ def render_motion(
     summary = dict(
         motion=motion.names[clip_index],
         terrain_source=getattr(motion, "terrain_source", "none"),
+        terrain_evaluation=getattr(motion, "terrain_evaluation", None),
         initial_scan=initial_scan,
         video_frames=steps,
         sim_r=float(reward_sum) / (steps * MAX_STEP_REWARD),
@@ -381,18 +386,18 @@ def main(argv=None):
     if robot.terrain_scenes:
         if arguments.terrain_source == "lidar":
             raise ValueError("PHP rotated-box evaluation currently requires --terrain-source geometry")
-        if len(motion.files) != 1:
-            raise ValueError("Evaluate PHP terrain policies one motion at a time with --motions <prepared motion name>")
-        scene = dict(zip(robot.terrain_motion_names, robot.terrain_scenes))[Path(motion.files[0]).name]
-        robot = replace(robot, terrain_boxes=scene, terrain_scenes=(scene,),
-                        terrain_motion_names=(Path(motion.files[0]).name,))
+    from .evaluation_terrain import prepare_evaluation_terrain
+    robot, contact_archives, terrain_evaluation = prepare_evaluation_terrain(motion, robot, arguments.terrain_variant)
+    motion.terrain_evaluation = terrain_evaluation
+    if terrain_evaluation is not None:
+        print("Terrain evaluation " + json.dumps(terrain_evaluation), flush=True)
     from .contact_inputs import attach_contact_inputs
     config.policy_command = actor_config.get("policy_command", "motion")
     config.contact_goal_lookahead_s = actor_config.get("contact_goal_lookahead_s", 1.0)
     config.lidar = actor_config.get("lidar", {})
     config.terrain_source = arguments.terrain_source or actor_config.get("terrain_source", "geometry")
     config.height_scan_noise = actor_config.get("height_scan_noise", {"uniform": .1, "episode_bias": .05})
-    attach_contact_inputs(motion, robot, config)
+    attach_contact_inputs(motion, robot, config, archives=contact_archives)
     history_length, command_frames = (actor_config["hist"], actor_config["goal_frames"])
     actor = Actor(
         transforms.compute_observation_dim(robot.num_joints),
@@ -426,6 +431,8 @@ def main(argv=None):
     def export(renderer=None, render_data=None, ghost=None, native_renderer=None):
         for clip_index in range(len(motion.names)):
             suffix = f".{config.terrain_source}" if config.policy_command == "contact" else ""
+            if arguments.terrain_variant is not None:
+                suffix = f".variant{arguments.terrain_variant}" + suffix
             output_path = output_directory / (motion.names[clip_index] + suffix + ".mp4")
             render_motion(
                 env,

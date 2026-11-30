@@ -142,6 +142,62 @@ def test_joint_training_updates_use_matching_terrain_after_replay_and_mirror(ter
         assert torch.isfinite(value).all()
 
 
+def test_evaluation_variant_switches_geometry_and_contacts_without_rewriting_data(terrain_trainer):
+    import hashlib
+
+    from readable_mimic.contact_inputs import attach_contact_inputs, terrain_scan
+    from readable_mimic.evaluate import load_evaluation_motion, parse_args
+    from readable_mimic.evaluation_terrain import prepare_evaluation_terrain
+
+    trainer = terrain_trainer
+    motion = load_evaluation_motion(
+        trainer.config.motion_dir, trainer.robot, trainer.kinematics, "cpu", "raised__standing_motion"
+    )
+    path = Path(motion.files[0])
+    terrain_path = path.with_name(path.name.replace("_motion.npz", "_terrain.npy"))
+    boxes = np.load(terrain_path)
+    boxes[:, 1, 0] = 3.0  # Remove support beneath the unchanged standing reference.
+    boxes[:, 2, 2] = 0.15
+    boxes[:, 2, 9] = 0.3  # A higher box now intersects the unchanged reference feet.
+    np.save(terrain_path, boxes)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    with np.load(path) as archive:
+        original_qpos = archive["qpos"].copy()
+        original_flags = archive["contact_flags"].copy()
+    robot, overrides, info = prepare_evaluation_terrain(motion, trainer.robot)
+    assert overrides is None and info["variant"] == 0
+    robot, overrides, info = prepare_evaluation_terrain(motion, trainer.robot, 0)
+    assert not info["geometry_changed_from_prepared"]
+    np.testing.assert_array_equal(overrides[motion.files[0]]["contact_flags"], original_flags)
+    robot, overrides, info = prepare_evaluation_terrain(motion, trainer.robot, 1)
+    assert info["variant"] == 1 and not info["reference_motion_changed"]
+    assert info["geometry_changed_from_prepared"]
+    assert not overrides[motion.files[0]]["contact_flags"][:, :2].any()
+    np.testing.assert_array_equal(overrides[motion.files[0]]["qpos"], original_qpos)
+    attach_contact_inputs(motion, robot, trainer.config, archives=overrides)
+    frames = torch.tensor([0])
+    state = motion.ref_state(frames)
+    scan = terrain_scan(state, motion, (9, 7), frames=frames)
+    torch.testing.assert_close(scan, -state[0][:, 2:3].expand_as(scan))
+    torch.testing.assert_close(motion.terrain_bank.for_frames(frames)[0, 0, 0], torch.tensor(3.0))
+    assert not motion.contact_flags[:, :2].any()
+    robot, overrides, info = prepare_evaluation_terrain(motion, trainer.robot, 2)
+    assert info["ref_penetration_max_m"] > 0.09 and not info["ref_geometry_clear_5mm"]
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
+    assert parse_args(["--checkpoint", "test.pt", "--terrain-variant", "1"]).terrain_variant == 1
+    with pytest.raises(SystemExit):
+        parse_args(["--checkpoint", "test.pt", "--terrain-variant", "-1"])
+    with pytest.raises(ValueError, match="variant"):
+        prepare_evaluation_terrain(motion, trainer.robot, 10)
+    flat = load_evaluation_motion(
+        trainer.config.motion_dir, trainer.robot, trainer.kinematics, "cpu", "flat__standing_motion"
+    )
+    robot, overrides, info = prepare_evaluation_terrain(flat, trainer.robot, 7)
+    assert not info["geometry_changed_from_prepared"]
+    attach_contact_inputs(flat, robot, trainer.config, archives=overrides)
+    assert flat.contact_flags[:, :2].any()
+
+
 def test_genesis_fixed_terrain_groups_have_different_collision_heights(tmp_path, monkeypatch):
     """Optional real-physics test, run on a server with the Genesis extra installed."""
     pytest.importorskip("genesis")

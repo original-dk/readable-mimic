@@ -77,22 +77,8 @@ def load_php_qpos(archive):
 
 
 def load_terrain(path, variant=0):
-    boxes = np.load(filesystem_path(path), allow_pickle=False)
-    if variant < 0:
-        raise ValueError("terrain variant must be nonnegative")
-    if boxes.size == 0:
-        variants = boxes.shape[1] if boxes.ndim == 3 else 1
-        if variant >= variants:
-            raise ValueError(f"Invalid terrain variant {variant} for {boxes.shape}")
-        return np.empty((0, 10))
-    if boxes.ndim != 3 or boxes.shape[-1] != 10 or variant >= boxes.shape[1]:
-        raise ValueError(f"Expected terrain (boxes, variants, 10); invalid variant {variant} for {boxes.shape}")
-    boxes = boxes[:, variant].copy()
-    norms = np.linalg.norm(boxes[:, 3:7], axis=-1, keepdims=True)
-    if not np.isfinite(boxes).all() or (boxes[:, 7:] <= 0).any() or (norms < 1e-8).any():
-        raise ValueError("Invalid terrain position, quaternion or full box dimensions")
-    boxes[:, 3:7] /= norms
-    return boxes
+    from readable_mimic.terrain import load_box_variant
+    return load_box_variant(path, variant)
 
 
 def play(motion_path, mjcf_path, fps=None, loop=False, headless=False, lidar=False, lidar_settings=None, snapshot=None, snapshot_frame=160, terrain_path=None, terrain_variant=0):

@@ -1,6 +1,7 @@
 """Fixed scene geometry shared by physics, rendering and privileged dynamics inputs."""
 
 import json
+import os
 import xml.etree.ElementTree as ET
 from dataclasses import replace
 from functools import partial
@@ -9,6 +10,31 @@ from pathlib import Path
 import mujoco
 import numpy as np
 import torch
+
+
+def load_box_variant(path, variant):
+    """PHP box arrays store (box, complete-scene variant, xyz+wxyz+full size)."""
+    path = str(Path(path).resolve())
+    if os.name == "nt" and not path.startswith("\\\\?\\"):
+        path = "\\\\?\\" + path
+    boxes = np.load(path, allow_pickle=False)
+    if variant < 0:
+        raise ValueError("terrain variant must be nonnegative")
+    if boxes.size == 0:
+        variants = boxes.shape[1] if boxes.ndim == 3 else 1
+        if variant >= variants:
+            raise ValueError(f"Invalid terrain variant {variant} for {boxes.shape}")
+        return np.empty((0, 10))
+    if boxes.ndim != 3 or boxes.shape[-1] != 10 or variant >= boxes.shape[1]:
+        raise ValueError(
+            f"Expected terrain (boxes, variants, 10); invalid variant {variant} for {boxes.shape}"
+        )
+    boxes = boxes[:, variant].copy()
+    norms = np.linalg.norm(boxes[:, 3:7], axis=-1, keepdims=True)
+    if not np.isfinite(boxes).all() or (boxes[:, 7:] <= 0).any() or (norms < 1e-8).any():
+        raise ValueError("Invalid terrain position, quaternion or full box dimensions")
+    boxes[:, 3:7] /= norms
+    return boxes
 
 
 def load_npz_motion(path, joint_names=None):

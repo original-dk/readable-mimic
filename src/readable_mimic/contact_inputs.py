@@ -7,6 +7,7 @@ import hashlib
 from pathlib import Path
 import numpy as np
 import torch
+from contextlib import nullcontext
 
 from .rotations import yaw_mat, mv3
 from .lidar import query_snapshot
@@ -21,7 +22,7 @@ CONTACT_BODIES = (
 COMMAND_DIM = 63 + 27 + 3
 
 
-def attach_contact_inputs(motion, robot, config):
+def attach_contact_inputs(motion, robot, config, archives=None):
     if getattr(config, "policy_command", "motion") != "contact":
         return
     if not robot.has_terrain:
@@ -30,7 +31,8 @@ def attach_contact_inputs(motion, robot, config):
     selected_scenes = []
     targets, valid, flags, bodies = [], [], [], []
     for path, (start, end) in zip(motion.files, motion._clip_bounds):
-        with np.load(path, allow_pickle=False) as archive:
+        with (nullcontext(archives[path]) if archives is not None and path in archives
+              else np.load(path, allow_pickle=False)) as archive:
             metadata = json.loads(str(archive["metadata"]))
             if metadata.get("contact_body_links") != list(CONTACT_BODIES):
                 raise ValueError(f"Regenerate contact labels with tools/label_contacts.py: {path}")

@@ -778,6 +778,18 @@ actor、WM、critic 的扫描均查询该样本的地形；replay 根据已保�
 UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis python -m readable_mimic.evaluate --config config.php_parkour.json --checkpoint runs/php_parkour/last.pt --motions low-step__forward_walk0.5s_step0.5s_motion --terrain-source geometry --output-dir videos/php_parkour
 ```
 
+评估其他地形变体，在上述命令加 `--terrain-variant 1`（可选 0–9）。它会加载该 motion 配套 NPY 的
+同一组 box 变体，同步切换物理场景和高度扫描，并在内存中按新场景重新标注参考接触目标。
+不会覆盖准备好的训练文件，也不会重新 IK 或修改参考 motion。显式指定变体时输出文件带
+`.variant1.geometry` 等后缀，避免覆盖默认结果；不指定参数时仍使用准备好的变体 0 和接触标注。
+
+当前训练只使用变体 0，因此其他变体属于**已知动作上的地形泛化评估**，并非新动作或完整 planner 的泛化测试。
+接触目标仍由参考轨迹和新地形几何提供，属于给定参考接触指令的 tracker 测试。
+显式指定变体时，日志及结果 JSON 的 `terrain_evaluation` 记录变体、标注来源和参考轨迹在新场景中的穿透统计。
+其中 `geometry_changed_from_prepared` 标明几何是否真的不同；空地形的多个变体相同，换编号并不能测试泛化。
+`ref_geometry_clear_5mm` 只说明参考轨迹穿透不超过 5 mm；不保证有足够支撑或动力学可行。
+如果新变体本身与参考轨迹冲突，失败不能只归因于策略泛化不足。
+
 <details>
 <summary>高级：手动分步修复、参数与报告说明</summary>
 
