@@ -965,3 +965,26 @@ actor 的 replay 想象起点和 WM 数据采样不受此功能限制，motion �
 若某条动作没有合法起点则报错。DR 扰动后的姿态不保证无碰撞；关闭 `enabled` 即恢复原候选起点。
 
 </details>
+
+### 独立接触指令评估
+
+`evaluate_contact` 使用原生 MuJoCo 运行 contact checkpoint，从任务 JSON 读取初始站姿、地形和接触阶段。
+
+```bash
+UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis python -m readable_mimic.evaluate_contact --checkpoint runs/php_parkour_compile_actor/last.pt --task contact_task.stand.json --terrain-source lidar --duration 120 --output outputs/contact_eval.json
+```
+
+`--headless` 可关闭窗口。`--terrain-source geometry` 使用精确场景扫描进行对照。
+`contact_task.stand.json` 是平地站立接口示例，可复制后配置新地形与目标。`boxes` 每项为
+`[x,y,z,qw,qx,qy,qz,size_x,size_y,size_z]`（完整尺寸）。`initial_base_pos`、可选的
+`initial_base_quat`（wxyz）和 `initial_joint_pos` 定义起始姿态，省略关节位置时使用机器人默认站姿。
+
+每个 stage 提供九个世界坐标 `targets` 和对应的 `valid`，顺序为左脚踝、右脚踝、左膝、右膝、
+左手腕、右手腕、左肘、右肘、骨盆。坐标对应这些 link 的原点。另提供 `goal_xy` 和世界朝向 `yaw`（弧度）。
+所有有效目标距离小于 `contact_tolerance`（默认 0.08 m），且基座抵达 `goal_xy` 的
+`goal_tolerance`（默认 0.2 m）范围内，持续 `hold_s`（默认 0.1 s）后切换下一阶段。
+此处接触达成按几何距离判断。接触目标仍按训练时可见范围裁剪，超出前后 0.8 m 或左右 0.5 m 的目标编码为零。
+
+完成全部阶段记为 success，基座竖直方向余弦低于 `min_upright`（默认 0.5）记为 fall，
+超过时限记为 timeout。结果 JSON 记录阶段完成比例、各阶段到达时间、总用时及最终位置。
+任务持续运行到成功、跌倒或超时，阶段由达成条件驱动。该入口使用名义 PD 参数和 5 ms 物理步，策略每 20 ms 执行。
