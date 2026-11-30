@@ -338,8 +338,6 @@ class TrainingUpdates:
                 motion_frame_index + self.horizon
                 <= self.motion.end_frame(motion_frame_index)
             )
-            if hasattr(self.motion, "legal_start_mask"):
-                valid_starts &= self.motion.legal_start_mask[motion_frame_index]
             selected_indices = valid_starts.nonzero(as_tuple=False).squeeze(-1)[: batch_size - num_samples]
             (
                 starts.append({field_name: value[selected_indices] for field_name, value in start.items()}),

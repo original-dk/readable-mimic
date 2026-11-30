@@ -119,17 +119,6 @@ class ModelRankedReset(nn.Module):
         counts = (torch.minimum(motion.bin_start + BIN_FRAMES - 1, end)
                   - motion.bin_start + 1).clamp_min(0)
         starts = motion.bin_start
-        if hasattr(motion, "legal_start_mask"):
-            from .self_collision_starts import frame_pool
-            pool, counts = frame_pool(motion, config.reset_tail)
-            self.register_buffer("frame_pool", pool, persistent=False)
-            starts = pool[:, 0]
-            clip_counts = torch.zeros(len(motion.clip_end), device=counts.device, dtype=counts.dtype)
-            clip_counts.scatter_add_(0, motion.bin_clip, counts)
-            empty = (clip_counts == 0).nonzero().flatten().tolist()
-            if empty:
-                raise ValueError("No legal model-ranked reset starts after self-collision/tail exclusion: "
-                                 + " | ".join(str(motion.files[i]) for i in empty))
         valid = (counts > 0).nonzero().flatten()
         if not len(valid):
             raise ValueError("No legal model-ranked reset starts before the clip tail")
@@ -157,9 +146,6 @@ class ModelRankedReset(nn.Module):
                 if len(pool):
                     draw, available = sample_clip_bins(self.motion, clips, pool)
                     bins = torch.where(use & available, draw, bins)
-            if hasattr(self, "frame_pool"):
-                from .self_collision_starts import sample_pool
-                return sample_pool(self.frame_pool, self.counts, bins)
             return self.starts[bins] + (torch.rand(count, device=device) * self.counts[bins]).long()
         uniform = torch.randint(len(self.valid_bins), (count,), device=device)
         hard = self.hard.nonzero().flatten()
@@ -173,9 +159,6 @@ class ModelRankedReset(nn.Module):
             past_draw = past[torch.randint(len(past), (count,), device=device)]
             selected = torch.where(choice >= 0.9, past_draw, selected)
         bins = self.valid_bins[selected]
-        if hasattr(self, "frame_pool"):
-            from .self_collision_starts import sample_pool
-            return sample_pool(self.frame_pool, self.counts, bins)
         offsets = (torch.rand(count, device=device) * self.counts[bins]).long()
         return self.starts[bins] + offsets
 

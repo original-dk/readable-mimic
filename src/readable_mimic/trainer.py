@@ -48,8 +48,6 @@ class Trainer:
         self.robot = configure_scene(self.robot, config)
         self.kinematics = Kinematics(self.robot, self.device)
         self.motion = ReferenceMotion.from_dir(config.motion_dir, self.robot, self.kinematics, self.device)
-        from .self_collision_starts import attach_legal_starts
-        attach_legal_starts(self.motion, self.robot, getattr(config, "self_collision_reset", {}))
         if self.robot.terrain_scenes and tuple(Path(p).name for p in self.motion.files) != self.robot.terrain_motion_names:
             raise ValueError("Training motion files must exactly match terrain_manifest order")
         if self.robot.has_terrain:

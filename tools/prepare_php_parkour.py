@@ -304,7 +304,6 @@ def main():
     )
     if not config_exists:
         config.update(log_dir="runs/php_parkour", resume=None, failure_reset_fraction=0.0)
-    config.setdefault("self_collision_reset", {"enabled": True, "threshold_mm": 1.0, "margin_frames": 50})
     # Drop the Windows extended-path prefix by storing portable paths relative to the repo root.
     for key in ("motion_dir", "terrain_manifest"):
         config[key] = config[key].replace("\\", "/")

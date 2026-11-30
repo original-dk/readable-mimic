@@ -99,17 +99,6 @@ class TrackingEnv:
     def sample_motion_frames(self, num_samples, clips=None):
         if self.reset_sampler is not None:
             return self.reset_sampler.sample(num_samples) if clips is None else self.reset_sampler.sample(num_samples, clips=clips)
-        if hasattr(self.motion, "legal_start_mask"):
-            from .self_collision_starts import sample_pool
-            from .terrain import sample_clip_bins
-            bins = (self.motion.reset_frame_counts > 0).nonzero().flatten()
-            if clips is None:
-                bins = bins[torch.randint(len(bins), (num_samples,), device=self.device)]
-            else:
-                bins, available = sample_clip_bins(self.motion, clips, bins)
-                if not available.all():
-                    raise ValueError("Assigned motion has no legal self-collision reset starts")
-            return sample_pool(self.motion.reset_frame_pool, self.motion.reset_frame_counts, bins)
         if clips is None:
             bin_indices = torch.randint(self.motion.num_bins, (num_samples,), device=self.device)
         else:
@@ -133,9 +122,6 @@ class TrackingEnv:
                 motion_frames = self.failure_reset.choose(env_indices, motion_frames)
         elif self.failure_reset is not None:
             self.failure_reset.target_bin[env_indices] = -1
-        if not self.evaluation and hasattr(self.motion, "legal_start_mask"):
-            if not self.motion.legal_start_mask[motion_frames].all():
-                raise ValueError("Training reset requested a self-collision-excluded reference frame")
         if self.scene_clip_ids is not None:
             actual = torch.searchsorted(self.motion.clip_end, motion_frames.contiguous())
             if not torch.equal(actual, self.scene_clip_ids[env_indices]):
