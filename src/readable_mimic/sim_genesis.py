@@ -49,9 +49,18 @@ class GenesisSim:
             for slot in range(max(map(len, robot.terrain_scenes))):
                 variants = []
                 for boxes in robot.terrain_scenes:
-                    box = boxes[slot] if slot < len(boxes) else (0, 0, -10, 1, 0, 0, 0, .01, .01, .01)
-                    variants.append(gs.morphs.Box(pos=box[:3], quat=box[3:7], size=box[7:],
-                                                   fixed=True, batch_fixed_verts=True))
+                    if slot < len(boxes):
+                        box = boxes[slot]
+                        variants.append(gs.morphs.Box(
+                            pos=box[:3], quat=box[3:7], size=box[7:],
+                            fixed=True, batch_fixed_verts=True,
+                        ))
+                    else:
+                        # Keep the variant index while leaving its collision range empty.
+                        variants.append(gs.morphs.Box(
+                            pos=(0, 0, -10), size=(.01, .01, .01), fixed=True,
+                            collision=False, batch_fixed_verts=True,
+                        ))
                 self.terrain_entities.append(self.scene.add_entity(variants))
         else:
             self.terrain_entities = add_genesis_boxes(self.scene, robot.terrain_boxes)

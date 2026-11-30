@@ -472,10 +472,13 @@ class TrainingUpdates:
             self.grad_metrics["start_importance_min"] = importance.min()
             self.grad_metrics["start_importance_max"] = importance.max()
             set_requires_grad(self.actor, True)
-            for step_index in range(self.horizon):
+            # Group independent policy evaluations while keeping the activation
+            # memory bounded independently of the imagination horizon.
+            for start_step in range(0, self.horizon, 4):
+                steps = slice(start_step, start_step + 4)
                 surrogate = self.policy_gradient_loss(
-                    policy_histories[step_index], policy_commands[step_index],
-                    weighted_gradients[step_index] / batch_size,
+                    flat(policy_histories[steps]), flat(policy_commands[steps]),
+                    weighted_gradients[steps].flatten(0, 1) / batch_size,
                 )
                 surrogate.backward()
         else:
