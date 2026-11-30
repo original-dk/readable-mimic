@@ -63,7 +63,15 @@ def parse_args(argv=None):
 def select_motion_indices(names, requested_motions):
     if requested_motions == "all":
         return list(range(len(names)))
-    requested_names = [Path(name.strip()).stem for name in requested_motions.split("|")]
+    requested_names = []
+    for value in requested_motions.split("|"):
+        name = Path(value.strip()).name
+        # PHP clip names contain decimal durations (e.g. walk0.5s). Strip only
+        # actual motion-file extensions; Path.stem truncates extensionless names.
+        suffix = Path(name).suffix
+        if name not in names and suffix.lower() in (".npz", ".csv"):
+            name = name[:-len(suffix)]
+        requested_names.append(name)
     unknown = [name for name in requested_names if name not in names]
     if unknown:
         raise ValueError(f"Unknown motion names: {unknown}. Available: {' | '.join(names)}")

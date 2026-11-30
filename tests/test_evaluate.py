@@ -44,6 +44,15 @@ def test_cli_selection_and_ema_weights():
     torch.testing.assert_close(select_actor_weights(checkpoint)["weight"], torch.tensor([1.0]))
 
 
+@pytest.mark.parametrize("ending", ["", ".npz", ".NPZ", ".csv"])
+def test_php_names_keep_decimal_durations(ending):
+    name = "low-step__right_90_walk0.5s_step0s_motion"
+    other = "high-climb-76__run_forward_0.6s_step0.8s_motion"
+    assert select_motion_indices([name, other], name + ending) == [0]
+    assert select_motion_indices([name, other], f"{other}|data/motions/{name}{ending}") == [1, 0]
+    assert select_motion_indices([name, other], "all") == [0, 1]
+
+
 def test_ghost_pose_and_scene_without_physics_changes(tiny_trainer):
     trainer = tiny_trainer
     ref_state = trainer.motion.ref_state(torch.tensor([12]))
