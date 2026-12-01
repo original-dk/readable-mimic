@@ -34,6 +34,8 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", "--ckpt", required=True)
     parser.add_argument("--func-encoder", help="Use a supervised task encoder with this checkpoint's frozen decoder.")
+    parser.add_argument("--terrain-source", choices=("geometry", "lidar"), default="geometry",
+                        help="Source of the func encoder's 17×11 height scan.")
     parser.add_argument("--output-dir", default="videos", help="One MP4 per selected trajectory.")
     parser.add_argument("--config", default="config.json")
     parser.add_argument("--dr", help="Fixed DR JSON, shared with deployment playback.")
@@ -61,6 +63,8 @@ def parse_args(argv=None):
         parser.error("--duration must be finite and positive")
     if arguments.terrain_variant is not None and arguments.terrain_variant < 0:
         parser.error("--terrain-variant must be nonnegative")
+    if arguments.terrain_source == "lidar" and not arguments.func_encoder:
+        parser.error("--terrain-source lidar requires --func-encoder")
     return arguments
 
 
@@ -178,6 +182,7 @@ def render_motion(
     native_renderer=None,
     start_frame=None,
     func_encoder=None,
+    lidar=None,
 ):
     command_frame_offsets = torch.arange(1, command_frames + 1, device=env.device)
     env_indices = torch.tensor([0], device=env.device)
@@ -200,6 +205,8 @@ def render_motion(
         else native_renderer.video_writer(output_path, round(1 / CONTROL_DT))
     )
     reward_sum = torch.zeros((), device=env.device)
+    known_sum = torch.zeros_like(reward_sum)
+    lidar_reset = True
     completed_returns = []
     failures = []
     clip_start = int(motion.clip_start[clip_index])
@@ -211,7 +218,12 @@ def render_motion(
             else:
                 state = env.state()
                 goal = reference_goal_command(state, env.motion_frame_index, motion)
-                scan = height_scan(state, env.robot_description.terrain_boxes, HEIGHT_SCAN_SHAPE)
+                if lidar is None:
+                    scan = height_scan(state, env.robot_description.terrain_boxes, HEIGHT_SCAN_SHAPE)
+                else:
+                    scan, known = lidar.scan(state, reset=lidar_reset)
+                    known_sum += known.float().mean()
+                    lidar_reset = False
                 action = actor.decode(history, func_encoder(history, goal, scan)).clamp(-20, 20)
             transition = env.step(action)
             reward_sum += transition["reward"].sum()
@@ -252,6 +264,7 @@ def render_motion(
             if bool(transition["done"][0]):
                 completed_returns.append(float(transition["normalized_episode_return"][0]))
                 env.reset(env_indices, sample_start_frame(motion, clip_index, start_frame))
+                lidar_reset = True
                 history = transforms.compute_observation_history(env.observe(), history_length)
             else:
                 history = transforms.update_observation_history(history, env.observe())
@@ -269,6 +282,10 @@ def render_motion(
         first_failure=failures[0] if failures else None,
         failures=failures,
     )
+    if func_encoder is not None:
+        summary["terrain_source"] = "geometry" if lidar is None else "lidar"
+    if lidar is not None:
+        summary["lidar_known_fraction"] = float(known_sum) / steps
     output_path.with_suffix(".json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps({key: value for key, value in summary.items() if key != "failures"}), flush=True)
 
@@ -337,12 +354,17 @@ def main(argv=None):
     history_length, command_frames = (actor_config["hist"], actor_config["goal_frames"])
     actor = load_actor(checkpoint, robot, config.device)
     func_encoder = None
+    lidar = None
     if arguments.func_encoder:
         if actor.ref_joint_pos_offset is not None:
             raise ValueError("Task encoder evaluation requires an Actor with pi_ref_skip=false")
         saved = torch.load(arguments.func_encoder, map_location="cpu", weights_only=True)
         func_encoder = FuncEncoder(**saved["architecture"]).to(config.device).eval()
         func_encoder.load_state_dict(saved["func_encoder"])
+        if arguments.terrain_source == "lidar":
+            from .lidar import LidarPerception
+
+            lidar = LidarPerception(robot, kinematics, config.device)
     task = TrackingTask(kinematics, motion, RewardConfig(**config.reward), robot.terrain_boxes)
     env = TrackingEnv(
         config.simulation,
@@ -366,6 +388,8 @@ def main(argv=None):
             suffix = "" if arguments.terrain_variant is None else f".variant{arguments.terrain_variant}"
             if func_encoder is not None:
                 suffix += ".func_encoder"
+            if lidar is not None:
+                suffix += ".lidar"
             output_path = output_directory / (motion.names[clip_index] + suffix + ".mp4")
             render_motion(
                 env,
@@ -383,6 +407,7 @@ def main(argv=None):
                 native_renderer=native_renderer,
                 start_frame=arguments.start_frame,
                 func_encoder=func_encoder,
+                lidar=lidar,
             )
             print(f"Saved {output_path.resolve()}", flush=True)
 

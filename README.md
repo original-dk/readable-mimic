@@ -714,6 +714,11 @@ UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis --locked \
 输出保存到 `runs/umi_php_step2_replay/last.pt`，
 可直接替换评估命令里的 `--func-encoder` 路径。
 
+评估任务编码器时可加 `--terrain-source lidar`。头部虚拟 LiDAR 以 10 Hz 对地面和 PHP box
+做首命中射线扫描，用仿真位姿累积高程图，再读取编码器需要的 17×11 网格。
+每次 reset 清空地图。未知高度用 `-4 m` 表示，默认测距无噪声。
+结果文件带 `.lidar` 后缀，并记录扫描中可用单元的平均比例。
+
 评估其他地形变体，在上述命令加 `--terrain-variant 1`（可选 0–9）。它会加载该 motion 配套 NPY 的
 box 变体，切换物理场景并检查参考轨迹与新地形的接触和穿透。
 不会覆盖准备好的训练文件，也不会重新 IK 或修改参考 motion。显式指定变体时输出文件带
