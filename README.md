@@ -696,6 +696,23 @@ UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis --locked \
 `--func-encoder runs/umi_php_step1/last.pt`，可使用同一个冻结 Decoder 做闭环对比。
 评估的目标来自参考轨迹，适用于验证本阶段的 latent 对齐。
 
+#### PHP 任务编码器闭环微调
+
+从第一阶段权重开始，由学生在 Genesis 中采集 rollout 起点。冻结 Actor、WM 和 Critic，
+在 WM 中按当前想象状态重算 Goal 和高度图，通过原有的跟踪回报、软终止和 Critic bootstrap
+反传到任务编码器。保留小权重的 latent 蒸馏损失，可通过 `--bc-weight 0` 单独验证 BPTT。
+
+```bash
+UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis --locked \
+  python -m readable_mimic.train_func_encoder_bptt \
+  --config config.json --checkpoint runs/universal_motion_interface/last.pt \
+  --func-encoder runs/umi_php_step1/last.pt
+```
+
+默认采集 512 个环境，每轮从最后一步取可覆盖 16 步想象窗口的起点，每批反传 128 个起点。
+用 `--horizon` 和 `--batch-size` 调整反传显存。输出保存到 `runs/umi_php_step2/last.pt`，
+可直接替换评估命令里的 `--func-encoder` 路径。
+
 评估其他地形变体，在上述命令加 `--terrain-variant 1`（可选 0–9）。它会加载该 motion 配套 NPY 的
 box 变体，切换物理场景并检查参考轨迹与新地形的接触和穿透。
 不会覆盖准备好的训练文件，也不会重新 IK 或修改参考 motion。显式指定变体时输出文件带

@@ -30,6 +30,48 @@ def load_teacher(checkpoint, robot, device):
     return load_actor(checkpoint, robot, device).requires_grad_(False)
 
 
+def create_php_env(config, teacher_config, num_envs, device):
+    if not config.terrain_manifest:
+        raise ValueError("PHP training requires terrain_manifest")
+    robot = replace(
+        get_robot(config.robot),
+        domain_randomization=DomainRandomizationConfig(**teacher_config["domain_randomization"]),
+        observation_noise=ObservationNoiseConfig(**teacher_config["observation_noise"]),
+    )
+    robot = configure_scene(robot, config)
+    files, loader, robot = terrain_motion_source(None, robot, config.terrain_manifest)
+    kinematics = Kinematics(robot, device)
+    motion = ReferenceMotion(files, kinematics, device, loader)
+    configure_start_selection(
+        motion, robot, config.self_collision_reset, config.grad_optimization.get("reset_tail", 50),
+        load_motion=loader,
+    )
+    motion.terrain_bank = TerrainBank(motion, robot.terrain_scenes)
+    task = TrackingTask(kinematics, motion, RewardConfig(**teacher_config["reward"]))
+    return TrackingEnv(
+        config.simulation, num_envs, robot, motion, task, device,
+        max_episode_steps=config.max_episode_steps, backend=config.simulator,
+        genesis_settings=config.genesis,
+    )
+
+
+def observe_history(env, state, history):
+    observation = transforms.compute_observation(
+        state, env.last_action, env.xi, env.motion_frame_index, env.motion, env.default_joint_pos,
+    )
+    observation = transforms.apply_observation_noise(observation, env.observation_noise_limits)
+    return transforms.update_observation_history(history, observation, env.episode_step == 0)
+
+
+def save_encoder(output, student, architecture, teacher_checkpoint, iteration):
+    temporary = output / "last.pt.tmp"
+    torch.save(dict(
+        func_encoder=student.state_dict(), architecture=architecture,
+        teacher_checkpoint=str(Path(teacher_checkpoint).resolve()), iteration=iteration,
+    ), temporary)
+    temporary.replace(output / "last.pt")
+
+
 @torch.no_grad()
 def collect_rollout(env, teacher, history, command_offsets, steps):
     motion = env.motion
@@ -41,11 +83,7 @@ def collect_rollout(env, teacher, history, command_offsets, steps):
     for step in range(steps):
         frames = env.motion_frame_index
         state = env.state()
-        observation = transforms.compute_observation(
-            state, env.last_action, env.xi, frames, motion, env.default_joint_pos,
-        )
-        observation = transforms.apply_observation_noise(observation, env.observation_noise_limits)
-        history = transforms.update_observation_history(history, observation, env.episode_step == 0)
+        history = observe_history(env, state, history)
         command = transforms.compute_command(frames, command_offsets, motion)
         latent = teacher.encode(command)
         histories[step] = history
@@ -93,31 +131,12 @@ def train(config, args):
         torch.set_float32_matmul_precision("high" if config.allow_tf32 else "highest")
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False, mmap=True)
     teacher_config = checkpoint["config"]
-    robot = replace(
-        get_robot(config.robot),
-        domain_randomization=DomainRandomizationConfig(**teacher_config["domain_randomization"]),
-        observation_noise=ObservationNoiseConfig(**teacher_config["observation_noise"]),
-    )
-    teacher = load_teacher(checkpoint, robot, device)
+    teacher = load_teacher(checkpoint, get_robot(config.robot), device)
     goal_frames = teacher_config["goal_frames"]
     del checkpoint
 
-    robot = configure_scene(robot, config)
-    files, loader, robot = terrain_motion_source(None, robot, config.terrain_manifest)
-    kinematics = Kinematics(robot, device)
-    motion = ReferenceMotion(files, kinematics, device, loader)
-    configure_start_selection(
-        motion, robot, config.self_collision_reset, config.grad_optimization.get("reset_tail", 50),
-        load_motion=loader,
-    )
-    motion.terrain_bank = TerrainBank(motion, robot.terrain_scenes)
-    task = TrackingTask(kinematics, motion, RewardConfig(**teacher_config["reward"]))
-    env = TrackingEnv(
-        config.simulation, args.num_envs, robot, motion, task, device,
-        max_episode_steps=config.max_episode_steps, backend=config.simulator,
-        genesis_settings=config.genesis,
-    )
-    observation_dim = transforms.compute_observation_dim(robot.num_joints)
+    env = create_php_env(config, teacher_config, args.num_envs, device)
+    observation_dim = transforms.compute_observation_dim(env.num_joints)
     architecture = {"observation_dim": observation_dim, "history_length": teacher.history_length}
     student = FuncEncoder(**architecture).to(device)
     student.observation_normalizer.load_state_dict(teacher.observation_normalizer.state_dict())
@@ -140,12 +159,7 @@ def train(config, args):
             )), flush=True)
         del batch
         if iteration % args.save_every == 0 or iteration == args.iterations:
-            temporary = output / "last.pt.tmp"
-            torch.save(dict(
-                func_encoder=student.state_dict(), architecture=architecture,
-                teacher_checkpoint=str(Path(args.checkpoint).resolve()), iteration=iteration,
-            ), temporary)
-            temporary.replace(output / "last.pt")
+            save_encoder(output, student, architecture, args.checkpoint, iteration)
 
 
 def main(argv=None):

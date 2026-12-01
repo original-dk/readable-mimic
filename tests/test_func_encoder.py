@@ -64,3 +64,36 @@ def test_supervision_pairs_rollout_and_updates_only_func_encoder(tiny_trainer):
     assert all(parameter.grad is None for parameter in teacher.parameters())
     for name, value in teacher.state_dict().items():
         torch.testing.assert_close(value, teacher_before[name])
+
+
+def test_bptt_updates_encoder_with_no_bc_gradient(tiny_trainer):
+    from readable_mimic.func_encoder_rollout import FuncEncoderRollout
+    from readable_mimic.train_func_encoder_bptt import optimize_starts
+
+    trainer = tiny_trainer
+    env = SimpleNamespace(
+        device="cpu", motion=trainer.motion, task=trainer.task, robot_description=trainer.robot,
+        joint_pos_offset_limits=trainer.joint_pos_offset_limits, num_joints=trainer.robot.num_joints,
+        default_joint_pos=trainer.default_joint_pos, action_scale=trainer.updates.action_scale,
+        observation_noise_limits=torch.zeros(trainer.observation_dim),
+    )
+    with torch.no_grad():
+        trainer.world_model.network[-1].weight.normal_(std=0.01)
+    rollout = FuncEncoderRollout(
+        env, trainer.actor, trainer.world_model, trainer.critic, trainer.command_frames, 3, .99, 0.0,
+    )
+    start, history = trainer.buffer.sample_starts(4)
+    states = transforms.unflatten_state(history["state"])
+    observations = transforms.compute_observation(
+        states, history["last_action"], history["xi"], history["motion_frame_index"],
+        trainer.motion, trainer.default_joint_pos,
+    )
+    student = FuncEncoder(trainer.observation_dim, trainer.actor.history_length, hidden_dims=(8,))
+    optimizer = torch.optim.Adam(student.parameters(), lr=0.01)
+    before = student.network[0].weight.detach().clone()
+    metrics = optimize_starts(rollout, student, optimizer, start, observations, 2, 0.0)
+    assert torch.isfinite(metrics).all()
+    assert metrics[1] == 0
+    assert not torch.equal(before, student.network[0].weight)
+    for model in (trainer.actor, trainer.world_model, trainer.critic):
+        assert all(not parameter.requires_grad and parameter.grad is None for parameter in model.parameters())
