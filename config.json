@@ -18,6 +18,7 @@
   "num_envs": 4096,
   "iterations": 3500,
   "buffer_steps": 1000,
+  "replay_on_cpu": true,
   "utd": 0.4,
   "horizon": 64,
   "goal_frames": 10,
