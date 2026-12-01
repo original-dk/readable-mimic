@@ -69,6 +69,7 @@ class TrackingEnv:
         self.previous_target = torch.zeros(num_envs, self.num_joints, device=device)
         self.last_action = torch.zeros(num_envs, self.num_joints, device=device)
         self.episode_return = torch.zeros(num_envs, device=device)
+        self.terrain_bias = torch.zeros(num_envs, 1, device=device)
         self.failure_reset = None
         if failure_reset_fraction and not evaluation:
             from .failure_reset import FailureReset
@@ -169,6 +170,8 @@ class TrackingEnv:
         self.previous_target[env_indices] = joint_pos
         self.last_action[env_indices] = 0
         self.episode_return[env_indices] = 0
+        amplitude = 0. if self.evaluation else getattr(self.motion, "height_scan_noise", {}).get("episode_bias", 0.)
+        self.terrain_bias[env_indices] = torch.empty(num_resets, 1, device=self.device).uniform_(-amplitude, amplitude)
         if not self.evaluation:
             randomize_joint_pos_offsets(self.xi, env_indices, self.joint_pos_offset_limits)
             if self.robot_description.has_action_delay:
@@ -238,6 +241,7 @@ class TrackingEnv:
             termination=termination,
             done=done,
             transition_cut=done,
+            terrain_bias=self.terrain_bias.clone(),
         )
         if self.failure_reset is not None:
             self.failure_reset.observe(next_motion_frame_index, termination, done)

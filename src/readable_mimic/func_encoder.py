@@ -32,6 +32,37 @@ def reference_goal_command(state, frames, motion):
     return goal_command(state[0], state[1], motion.base_pos_w[targets], motion.base_rotation(targets))
 
 
+def missing_scan_patch(scan, fraction, probability=1., shape=HEIGHT_SCAN_SHAPE):
+    """Cheap spatially contiguous missing-data augmentation, not a LiDAR simulator."""
+    lower, upper = fraction
+    if upper == 0 or probability == 0:
+        return torch.zeros_like(scan, dtype=torch.bool)
+    rows, cols = shape
+    area = torch.empty_like(scan[..., :1]).uniform_(lower, upper) * (rows * cols)
+    aspect = torch.empty_like(area).uniform_(.5, 2.)
+    width = (area * aspect).sqrt().clamp(max=float(rows))
+    height = (area / width.clamp_min(1e-6)).clamp(max=float(cols))
+    width = (area / height.clamp_min(1e-6)).clamp(max=float(rows))
+    cx = (torch.rand_like(area) - .5) * (rows - width)
+    cy = (torch.rand_like(area) - .5) * (cols - height)
+    x = (torch.arange(rows, device=scan.device, dtype=scan.dtype) - (rows - 1) / 2).repeat_interleave(cols)
+    y = (torch.arange(cols, device=scan.device, dtype=scan.dtype) - (cols - 1) / 2).repeat(rows)
+    enabled = torch.rand_like(area) < probability
+    return enabled & ((x - cx).abs() < width / 2) & ((y - cy).abs() < height / 2)
+
+
+def randomize_height_scan(scan, noise, height_bias=None, unknown_height=-4., shape=HEIGHT_SCAN_SHAPE):
+    amount = noise["uniform"]
+    if amount:
+        scan = scan + (2 * torch.rand_like(scan) - 1) * amount
+    if height_bias is not None:
+        scan = scan + height_bias
+    missing = missing_scan_patch(
+        scan, noise.get("unknown_fraction", (0., 0.)), noise.get("unknown_probability", 1.), shape=shape,
+    )
+    return torch.where(~missing, scan, unknown_height)
+
+
 class FuncEncoder(nn.Module):
     def __init__(self, observation_dim, history_length, latent_dim=32, hidden_dims=(512, 256, 128)):
         super().__init__()
