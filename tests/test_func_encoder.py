@@ -66,34 +66,37 @@ def test_supervision_pairs_rollout_and_updates_only_func_encoder(tiny_trainer):
         torch.testing.assert_close(value, teacher_before[name])
 
 
-def test_bptt_updates_encoder_with_no_bc_gradient(tiny_trainer):
-    from readable_mimic.func_encoder_rollout import FuncEncoderRollout
-    from readable_mimic.train_func_encoder_bptt import optimize_starts
+def test_bptt_reuses_replay_and_capped_actor_update(tiny_trainer, tmp_path):
+    from copy import deepcopy
+    from readable_mimic.trainer import Trainer
 
-    trainer = tiny_trainer
-    env = SimpleNamespace(
-        device="cpu", motion=trainer.motion, task=trainer.task, robot_description=trainer.robot,
-        joint_pos_offset_limits=trainer.joint_pos_offset_limits, num_joints=trainer.robot.num_joints,
-        default_joint_pos=trainer.default_joint_pos, action_scale=trainer.updates.action_scale,
-        observation_noise_limits=torch.zeros(trainer.observation_dim),
-    )
-    with torch.no_grad():
-        trainer.world_model.network[-1].weight.normal_(std=0.01)
-    rollout = FuncEncoderRollout(
-        env, trainer.actor, trainer.world_model, trainer.critic, trainer.command_frames, 3, .99, 0.0,
-    )
-    start, history = trainer.buffer.sample_starts(4)
-    states = transforms.unflatten_state(history["state"])
-    observations = transforms.compute_observation(
-        states, history["last_action"], history["xi"], history["motion_frame_index"],
-        trainer.motion, trainer.default_joint_pos,
-    )
-    student = FuncEncoder(trainer.observation_dim, trainer.actor.history_length, hidden_dims=(8,))
-    optimizer = torch.optim.Adam(student.parameters(), lr=0.01)
-    before = student.network[0].weight.detach().clone()
-    metrics = optimize_starts(rollout, student, optimizer, start, observations, 2, 0.0)
-    assert torch.isfinite(metrics).all()
-    assert metrics[1] == 0
-    assert not torch.equal(before, student.network[0].weight)
-    for model in (trainer.actor, trainer.world_model, trainer.critic):
-        assert all(not parameter.requires_grad and parameter.grad is None for parameter in model.parameters())
+    teacher = tiny_trainer
+    config = deepcopy(teacher.config)
+    config.grad_optimization = {"cap": 10, "start_draw": True, "candidates": 2}
+    frozen_path = tmp_path / "teacher.pt"
+    teacher.save(frozen_path)
+    architecture = dict(observation_dim=teacher.observation_dim, history_length=teacher.actor.history_length,
+                        hidden_dims=(8, 8))
+    student = FuncEncoder(**architecture)
+    student_path = tmp_path / "student.pt"
+    torch.save(dict(func_encoder=student.state_dict(), architecture=architecture), student_path)
+
+    trainer = Trainer(config, frozen_checkpoint=frozen_path, encoder_checkpoint=student_path)
+    for name, data in teacher.buffer.data.items():
+        trainer.buffer.data[name].copy_(data)
+    trainer.buffer.size = teacher.buffer.size
+    trainer.buffer.write_index = teacher.buffer.write_index
+    before = trainer.func_encoder.network[0].weight.detach().clone()
+    models = (trainer.actor, trainer.world_model, trainer.critic)
+    frozen = [{name: value.clone() for name, value in model.state_dict().items()} for model in models]
+    assert all(torch.isfinite(value) for value in trainer.updates.update_actor())
+    assert not torch.equal(before, trainer.func_encoder.network[0].weight)
+    for model, state in zip(models, frozen):
+        assert all(not p.requires_grad and p.grad is None for p in model.parameters())
+        for name, value in model.state_dict().items():
+            torch.testing.assert_close(value, state[name])
+    output = tmp_path / "last.pt"
+    trainer.save(output)
+    saved = torch.load(output, weights_only=True)
+    assert saved["architecture"] == architecture
+    assert saved["teacher_checkpoint"] == str(frozen_path.resolve())

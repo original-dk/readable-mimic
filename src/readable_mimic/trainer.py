@@ -17,7 +17,8 @@ from .task import TrackingTask, RewardConfig, MAX_STEP_REWARD
 from .motion import ReferenceMotion
 from .kinematics import Kinematics
 from .mirror import Mirror
-from .actor import Actor, actor_kwargs
+from .actor import Actor, actor_kwargs, select_actor_weights
+from .func_encoder import FuncEncoder
 from .critic import Critic
 from .world_model import WorldModel
 from .optimizers import make_optimizer
@@ -25,8 +26,11 @@ from .robot import get_robot
 
 
 class Trainer:
-    def __init__(self, config):
+    def __init__(self, config, *, frozen_checkpoint=None, encoder_checkpoint=None):
+        if (frozen_checkpoint is None) != (encoder_checkpoint is None):
+            raise ValueError("Task encoder training requires both checkpoints")
         self.config = config
+        self.func_encoder = None
         self.device = config.device
         if torch.device(self.device).type == "cuda":
             # PyTorch 2.9 Inductor still reads allow_tf32 (pad_mm.py).
@@ -108,19 +112,44 @@ class Trainer:
                 joint_count, len(self.robot.tracked_bodies), self.xi_dim, command_dim, self.robot.has_action_delay
             )
         ).to(self.device)
-        self.world_model_optimizer = make_optimizer(
-            config.wm_opt, self.world_model, [self.world_model.network], config.lr, (0.9, 0.999)
-        )
+        if encoder_checkpoint is not None:
+            teacher = torch.load(frozen_checkpoint, map_location="cpu", weights_only=False, mmap=True)
+            if teacher["config"]["robot"] != config.robot:
+                raise ValueError("Checkpoint robot does not match the training configuration")
+            if teacher["config"].get("pi_ref_skip", False) or config.pi_ref_skip:
+                raise ValueError("Task encoder requires pi_ref_skip=false")
+            self.actor.load_state_dict(select_actor_weights(teacher))
+            self.world_model.load_state_dict(teacher["world_model"])
+            self.critic.load_state_dict(teacher["critic"])
+            for module in (self.actor, self.world_model, self.critic):
+                module.eval().requires_grad_(False)
+            saved = torch.load(encoder_checkpoint, map_location="cpu", weights_only=True)
+            self.encoder_architecture = saved["architecture"]
+            if (self.encoder_architecture["history_length"] != self.history_length
+                    or self.encoder_architecture["observation_dim"] != self.observation_dim):
+                raise ValueError("Task encoder inputs do not match the frozen Actor")
+            self.func_encoder = FuncEncoder(**self.encoder_architecture).to(self.device)
+            self.func_encoder.load_state_dict(saved["func_encoder"])
+            self.frozen_checkpoint = str(Path(frozen_checkpoint).resolve())
+        training_actor = self.actor if self.func_encoder is None else self.func_encoder
+        actor_layers = ([self.actor.command_encoder, self.actor.action_decoder]
+                        if self.func_encoder is None else [self.func_encoder.network])
+        self.world_model_optimizer = None
+        self.critic_optimizer = None
+        if self.func_encoder is None:
+            self.world_model_optimizer = make_optimizer(
+                config.wm_opt, self.world_model, [self.world_model.network], config.lr, (0.9, 0.999)
+            )
+            self.critic_optimizer = torch.optim.Adam(self.critic.parameters(), lr=config.lr)
         self.actor_optimizer = make_optimizer(
             config.pi_opt,
-            self.actor,
-            [self.actor.command_encoder, self.actor.action_decoder],
+            training_actor,
+            actor_layers,
             config.lr,
             (config.pi_beta1, 0.95),
         )
-        self.critic_optimizer = torch.optim.Adam(self.critic.parameters(), lr=config.lr)
         self.actor_average = torch.optim.swa_utils.AveragedModel(
-            self.actor,
+            training_actor,
             multi_avg_fn=torch.optim.swa_utils.get_ema_multi_avg_fn(config.pi_ema),
             use_buffers=True,
         )
@@ -170,6 +199,7 @@ class Trainer:
             xi_center=self.xi_center,
             xi_scale=self.xi_scale,
             command_frame_offsets=self.command_frame_offsets,
+            func_encoder=self.func_encoder,
         )
         from .grad_optimization import ModelRankedReset
         self.model_reset = None
@@ -229,17 +259,20 @@ class Trainer:
     def collect(self, steps):
         episode_returns = []
         for _ in range(steps):
-            observation = self.env.observe()
+            state = self.env.state() if self.func_encoder is not None else None
+            observation = self.env.observe() if state is None else self.env.observe(state)
             self.observation_history = transforms.update_observation_history(
                 self.observation_history, observation, self.env.episode_step == 0
             )
             command = transforms.compute_command(
                 self.env.motion_frame_index, self.command_frame_offsets, self.motion,
             )
-            self.actor.observation_normalizer.update(observation)
-            self.actor.command_normalizer.update(command)
+            if self.func_encoder is None:
+                self.actor.observation_normalizer.update(observation)
+                self.actor.command_normalizer.update(command)
+            policy_inputs = self.updates.policy_input(state, self.env.motion_frame_index, command)
             self.updates.timer.record("collect_prepare")
-            action = self.actor(self.observation_history, command)
+            action = self.updates.policy_action(self.observation_history, policy_inputs)
             action = (action + self.config.action_noise * torch.randn_like(action)).clamp(-20, 20)
             self.updates.timer.record("collect_actor")
             transition = self.env.step(action)
@@ -251,21 +284,22 @@ class Trainer:
                 0, transition["motion_frame_index"] + 1, transition["termination"].to(torch.int32)
             )
             self.buffer.add(transition)
-            inputs, targets, increments = transforms.compute_world_model_training_data(
-                self.world_model,
-                transforms.unflatten_state(transition["state"]),
-                transforms.unflatten_state(transition["next_state"]),
-                transition["action"],
-                transition["last_action"],
-                transition["xi"],
-                self.xi_center,
-                self.xi_scale,
-                previous_target=transition.get("previous_target"),
-                terrain_boxes=self.motion.terrain_bank.for_frames(transition["motion_frame_index"]),
-            )
-            self.world_model.input_normalizer.update(inputs)
-            self.world_model.output_normalizer.update(targets)
-            self.world_model.increment_normalizer.update(increments)
+            if self.func_encoder is None:
+                inputs, targets, increments = transforms.compute_world_model_training_data(
+                    self.world_model,
+                    transforms.unflatten_state(transition["state"]),
+                    transforms.unflatten_state(transition["next_state"]),
+                    transition["action"],
+                    transition["last_action"],
+                    transition["xi"],
+                    self.xi_center,
+                    self.xi_scale,
+                    previous_target=transition.get("previous_target"),
+                    terrain_boxes=self.motion.terrain_bank.for_frames(transition["motion_frame_index"]),
+                )
+                self.world_model.input_normalizer.update(inputs)
+                self.world_model.output_normalizer.update(targets)
+                self.world_model.increment_normalizer.update(increments)
             if "normalized_episode_return" in transition:
                 episode_returns.append(float(transition["normalized_episode_return"].mean()))
             self.updates.timer.record("collect_buffer")
@@ -284,8 +318,9 @@ class Trainer:
             (self.actor_optimizer, multiplier),
             (self.critic_optimizer, 1),
         ):
-            for group in optimizer.param_groups:
-                group["lr"] = rate * scale
+            if optimizer is not None:
+                for group in optimizer.param_groups:
+                    group["lr"] = rate * scale
 
     def run(self):
         config = self.config
@@ -316,9 +351,11 @@ class Trainer:
             returns = self.collect(steps)
             return_window.extend(returns)
             self.updates.timer.record("collect_other")
-            for _ in range(config.wm_batches):
-                world_model_loss, _ = self.updates.update_world_model()
-            metrics = {"iteration": iteration + 1, "world_model_loss": world_model_loss}
+            metrics = {"iteration": iteration + 1}
+            if self.func_encoder is None:
+                for _ in range(config.wm_batches):
+                    world_model_loss, _ = self.updates.update_world_model()
+                metrics["world_model_loss"] = world_model_loss
             self.updates.timer.record("world_model_other")
             if iteration >= config.wm_only_iters:
                 actor_loss, critic_loss, imagined_reward, gradient_norm, survival = (
@@ -326,11 +363,12 @@ class Trainer:
                 )
                 metrics.update(
                     actor_loss=actor_loss,
-                    critic_loss=critic_loss,
                     imagined_reward=imagined_reward,
                     gradient_norm=gradient_norm,
                     survival=survival,
                 )
+                if self.func_encoder is None:
+                    metrics["critic_loss"] = critic_loss
                 metrics.update(self.updates.grad_metrics)
             self.iteration = iteration + 1
             if (
@@ -401,6 +439,15 @@ class Trainer:
     def save(self, path):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        if self.func_encoder is not None:
+            temporary = path.with_suffix(".pt.tmp")
+            torch.save(dict(
+                func_encoder=self.actor_average.module.state_dict(),
+                architecture=self.encoder_architecture, teacher_checkpoint=self.frozen_checkpoint,
+                iteration=self.iteration,
+            ), temporary)
+            temporary.replace(path)
+            return
         state = {
             name: getattr(self, name).state_dict()
             for name in (

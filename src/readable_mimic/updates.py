@@ -6,6 +6,8 @@ import torch
 from .task import MAX_STEP_REWARD
 from torch import nn
 from .grad_optimization import GradientOptimizationConfig, GradientStartSampler, capped_action_gradients
+from .func_encoder import reference_goal_command
+from .terrain import height_scan
 
 
 def set_requires_grad(module, enabled):
@@ -34,12 +36,15 @@ class TrainingUpdates:
         xi_center,
         xi_scale,
         command_frame_offsets,
+        func_encoder=None,
     ):
         self.config = config
         self.grad_config = GradientOptimizationConfig(**getattr(config, "grad_optimization", {}))
         self.start_sampler = GradientStartSampler(self.grad_config, config.device)
         self.grad_metrics = {}
         self.actor = actor
+        self.func_encoder = func_encoder
+        self.trainable_actor = actor if func_encoder is None else func_encoder
         self.critic = critic
         self.world_model = world_model
         self.buffer = buffer
@@ -69,7 +74,7 @@ class TrainingUpdates:
             config.gamma ** torch.arange(config.horizon, device=self.device, dtype=torch.float32)[:, None]
         )
         self.bootstrap_discount = config.gamma**config.horizon
-        if config.compile_world_model and torch.device(self.device).type == "cuda":
+        if func_encoder is None and config.compile_world_model and torch.device(self.device).type == "cuda":
             self.world_model_rollout = torch.compile(
                 self.world_model_rollout,
                 fullgraph=True,
@@ -116,8 +121,20 @@ class TrainingUpdates:
             state, motion_frame_index, normalized_xi, command, self.task, init_root, init_f, previous_target,
         )
 
-    def policy_gradient_loss(self, history, command, action_gradient):
-        return -(self.actor(history, command) * action_gradient).sum()
+    def policy_input(self, state, frames, command, boxes=None):
+        if self.func_encoder is None:
+            return command
+        if boxes is None:
+            boxes = self.motion.terrain_bank.for_frames(frames)
+        return torch.cat((reference_goal_command(state, frames, self.motion), height_scan(state, boxes)), -1)
+
+    def policy_action(self, history, inputs):
+        if self.func_encoder is None:
+            return self.actor(history, inputs)
+        return self.actor.decode(history, self.func_encoder(history, inputs[..., :3], inputs[..., 3:]))
+
+    def policy_gradient_loss(self, history, inputs, action_gradient):
+        return -(self.policy_action(history, inputs) * action_gradient).sum()
 
     @torch.no_grad()
     def sample_actor_starts(self):
@@ -214,11 +231,16 @@ class TrainingUpdates:
         action_perturbation=None,
         noisy=True,
         previous_target=None,
+        policy_inputs=None,
+        geometry=None,
     ):
-        action = self.actor(observation_history, command)
+        if geometry is None:
+            geometry = self.motion.terrain_bank.for_frames(motion_frame_index)
+        if policy_inputs is None:
+            policy_inputs = self.policy_input(state, motion_frame_index, command, geometry)
+        action = self.policy_action(observation_history, policy_inputs)
         if action_perturbation is not None:
             action = action + action_perturbation
-        geometry = self.motion.terrain_bank.for_frames(motion_frame_index)
         next_state = self.world_model.step(state, action, last_action, normalized_xi, previous_target, terrain_boxes=geometry)
         next_motion_frame_index = motion_frame_index + 1
         next_observation = transforms.compute_observation(
@@ -358,14 +380,15 @@ class TrainingUpdates:
         set_requires_grad(self.critic, False)
         capped = self.grad_config.cap > 0
         if capped:
-            set_requires_grad(self.actor, False)
-        action_perturbations, policy_histories, policy_commands = [], [], []
+            set_requires_grad(self.trainable_actor, False)
+        action_perturbations, policy_histories, policy_inputs_history = [], [], []
         batch_size = self.config.pi_batch
         initial_command = transforms.compute_command(
             motion_frame_index, self.command_frame_offsets, self.motion
         )
         command = initial_command
         initial_state = state
+        geometry = self.motion.terrain_bank.for_frames(motion_frame_index)
         rollout_states, rollout_actions, rollout_last_actions, rollout_frames, rollout_commands = (
             [],
             [],
@@ -376,11 +399,12 @@ class TrainingUpdates:
         self.timer.record("actor_prepare")
         for step_index in range(self.horizon):
             perturbation = None
+            policy_inputs = self.policy_input(state, motion_frame_index, command, geometry)
             if capped:
                 perturbation = torch.zeros_like(last_action, requires_grad=True)
                 action_perturbations.append(perturbation)
                 policy_histories.append(observation_history.detach())
-                policy_commands.append(command.detach())
+                policy_inputs_history.append(policy_inputs.detach())
             rollout_last_actions.append(last_action)
             state, last_action, observation_history, motion_frame_index, command = self.imagine_step(
                 state,
@@ -392,6 +416,8 @@ class TrainingUpdates:
                 command,
                 action_perturbation=perturbation,
                 previous_target=previous_target,
+                policy_inputs=policy_inputs,
+                geometry=geometry,
             )
             if self.robot.has_action_delay:
                 previous_target = self.default_joint_pos + xi[:, 1:1 + self.robot.num_joints] + self.action_scale * last_action
@@ -451,46 +477,39 @@ class TrainingUpdates:
                 self.start_sampler.observe(quantiles, raw_norms)
             self.grad_metrics["start_importance_min"] = importance.min()
             self.grad_metrics["start_importance_max"] = importance.max()
-            set_requires_grad(self.actor, True)
+            set_requires_grad(self.trainable_actor, True)
             # Group independent policy evaluations while keeping the activation
             # memory bounded independently of the imagination horizon.
             for start_step in range(0, self.horizon, 4):
                 steps = slice(start_step, start_step + 4)
                 surrogate = self.policy_gradient_loss(
-                    flat(policy_histories[steps]), flat(policy_commands[steps]),
+                    flat(policy_histories[steps]), flat(policy_inputs_history[steps]),
                     weighted_gradients[steps].flatten(0, 1) / batch_size,
                 )
                 surrogate.backward()
         else:
             loss.backward()
         self.timer.record("actor_backward_gradients")
-        gradient_norm = nn.utils.clip_grad_norm_(self.actor.parameters(), 1.0)
+        gradient_norm = nn.utils.clip_grad_norm_(self.trainable_actor.parameters(), 1.0)
         if self.config.pi_clip_value > 0:
-            nn.utils.clip_grad_value_(self.actor.parameters(), self.config.pi_clip_value)
+            nn.utils.clip_grad_value_(self.trainable_actor.parameters(), self.config.pi_clip_value)
         self.timer.record("actor_backward_clip")
         if torch.isfinite(gradient_norm):
             self.actor_optimizer.step()
         self.timer.record("actor_backward_optimizer")
         if self.actor_average is not None:
-            self.actor_average.update_parameters(self.actor)
+            self.actor_average.update_parameters(self.trainable_actor)
         self.timer.record("actor_backward_ema")
-        set_requires_grad(self.world_model, True)
-        set_requires_grad(self.critic, True)
+        critic_loss = loss.new_zeros(())
+        if self.func_encoder is None:
+            set_requires_grad(self.world_model, True)
+            set_requires_grad(self.critic, True)
         self.timer.record("actor_backward_other")
-        critic_loss = self.update_critic(
-            initial_state,
-            rollout_states,
-            start,
-            rollout_frames,
-            initial_command,
-            rollout_commands,
-            normalized_xi,
-            detached_rewards,
-            detached_terminations,
-            batch_size,
-            importance,
-            rollout_actions,
-        )
+        if self.func_encoder is None:
+            critic_loss = self.update_critic(
+                initial_state, rollout_states, start, rollout_frames, initial_command, rollout_commands,
+                normalized_xi, detached_rewards, detached_terminations, batch_size, importance, rollout_actions,
+            )
         self.timer.record("critic")
         return (
             loss.detach(),

@@ -698,9 +698,9 @@ UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis --locked \
 
 #### PHP 任务编码器闭环微调
 
-从第一阶段权重开始，由学生在 Genesis 中采集 rollout 起点。冻结 Actor、WM 和 Critic，
-在 WM 中按当前想象状态重算 Goal 和高度图，通过原有的跟踪回报、软终止和 Critic bootstrap
-反传到任务编码器。保留小权重的 latent 蒸馏损失，可通过 `--bc-weight 0` 单独验证 BPTT。
+从第一阶段权重开始，沿用标准 Trainer 的 Genesis 采集、replay 起点采样、想象 rollout、
+跟踪奖励、软终止、Critic bootstrap 和 Actor 梯度优化。冻结原 Actor、WM 和 Critic，
+优化器只更新任务编码器。想象过程中按当前预测状态重算 Goal 和高度图。
 
 ```bash
 UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis --locked \
@@ -709,8 +709,8 @@ UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis --locked \
   --func-encoder runs/umi_php_step1/last.pt
 ```
 
-默认采集 512 个环境，每轮从最后一步取可覆盖 16 步想象窗口的起点，每批反传 128 个起点。
-用 `--horizon` 和 `--batch-size` 调整反传显存。输出保存到 `runs/umi_php_step2/last.pt`，
+采样和显存参数沿用 `config.json` 的 `num_envs`、`pi_batch` 和 `horizon`，默认想象 64 步。
+输出保存到 `runs/umi_php_step2_replay/last.pt`，
 可直接替换评估命令里的 `--func-encoder` 路径。
 
 评估其他地形变体，在上述命令加 `--terrain-variant 1`（可选 0–9）。它会加载该 motion 配套 NPY 的

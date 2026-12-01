@@ -180,9 +180,9 @@ class TrackingEnv:
                 else:
                     self.xi[env_indices, -1] = self.robot_description.action_delay_steps
 
-    def observe(self):
+    def observe(self, state=None):
         observation = transforms.compute_observation(
-            self.state(),
+            self.state() if state is None else state,
             self.last_action,
             self.xi,
             self.motion_frame_index,
