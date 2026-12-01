@@ -43,16 +43,19 @@ class Actor(nn.Module):
     ) -> torch.Tensor:
         """obs_hist: (B, history_length, obs_dim) noisy observations, newest last. ``z`` (optional) is
         ``encode(command)`` computed beforehand."""
-        normalized_observation_history = self.observation_normalizer(observation_history).flatten(-2)
         if motion_latent is None:
             motion_latent = self.encode(command)
-        action = self.action_decoder(torch.cat((motion_latent, normalized_observation_history), -1))
+        action = self.decode(observation_history, motion_latent)
         if self.ref_joint_pos_offset is not None:
             ref_joint_pos = command[
                 ..., self.ref_joint_pos_offset : self.ref_joint_pos_offset + action.shape[-1]
             ]
             action = action + (ref_joint_pos - self.default_joint_pos) / self.action_scale
         return action
+
+    def decode(self, observation_history: torch.Tensor, motion_latent: torch.Tensor) -> torch.Tensor:
+        history = self.observation_normalizer(observation_history).flatten(-2)
+        return self.action_decoder(torch.cat((motion_latent, history), -1))
 
     def encode(self, command: torch.Tensor) -> torch.Tensor:
         """Motion latent z from the command features (reference only, independent of the robot state)."""
@@ -62,6 +65,36 @@ class Actor(nn.Module):
 def actor_kwargs(config: dict, robot) -> dict:
     """Policy keyword arguments of a run with the training arguments ``config``."""
     return {"ref_action_skip": ref_action_skip(config, robot)}
+
+
+def select_actor_weights(checkpoint):
+    average = checkpoint.get("actor_average")
+    if average is not None and int(average["n_averaged"]) > 0:
+        return {
+            name.removeprefix("module."): value
+            for name, value in average.items()
+            if name.startswith("module.")
+        }
+    return checkpoint["actor"]
+
+
+def load_actor(checkpoint, robot, device):
+    from .data_transforms import compute_command_dim, compute_observation_dim
+
+    config = checkpoint["config"]
+    if config["robot"] != robot.name:
+        raise ValueError("Checkpoint robot does not match the configured robot")
+    actor = Actor(
+        compute_observation_dim(robot.num_joints),
+        compute_command_dim(robot.num_joints, config["goal_frames"]),
+        robot.num_joints,
+        history_length=config["hist"],
+        encoder_hidden_dims=tuple(map(int, config["enc_hidden"].split(","))),
+        decoder_hidden_dims=tuple(map(int, config["dec_hidden"].split(","))),
+        **actor_kwargs(config, robot),
+    )
+    actor.load_state_dict(select_actor_weights(checkpoint))
+    return actor.to(device).eval()
 
 
 def ref_action_skip(config: dict, robot):

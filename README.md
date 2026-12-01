@@ -679,6 +679,23 @@ Actor 和 Critic 使用 motion 输入。WM 根据 motion 帧查询 17×11 局部
 UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis python -m readable_mimic.evaluate --config config.json --checkpoint runs/universal_motion_interface/last.pt --motions low-step__forward_walk0.5s_step0.5s_motion --output-dir videos/php_parkour
 ```
 
+#### PHP 任务编码器监督对齐
+
+从已训练的 motion checkpoint 加载冻结 Actor，在 PHP 地图上采集参考跟踪 rollout。
+学生输入是实际本体历史、以 1 秒后的参考根部为目标的三维相对命令，以及当前的 17×11 高度图。
+每步用冻结 Motion Encoder 的 32D 输出监督学生，日志同时记录 latent MSE 和冻结 Decoder 的动作 MSE。
+
+```bash
+UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis --locked \
+  python -m readable_mimic.train_func_encoder \
+  --config config.json --checkpoint runs/universal_motion_interface/last.pt
+```
+
+默认每轮采集 1024 个环境的 16 步，可用 `--num-envs`、`--rollout-steps` 和 `--batch-size` 调整。
+学生权重保存到 `runs/umi_php_step1/last.pt`。在上方评估命令加
+`--func-encoder runs/umi_php_step1/last.pt`，可使用同一个冻结 Decoder 做闭环对比。
+评估的目标来自参考轨迹，适用于验证本阶段的 latent 对齐。
+
 评估其他地形变体，在上述命令加 `--terrain-variant 1`（可选 0–9）。它会加载该 motion 配套 NPY 的
 box 变体，切换物理场景并检查参考轨迹与新地形的接触和穿透。
 不会覆盖准备好的训练文件，也不会重新 IK 或修改参考 motion。显式指定变体时输出文件带

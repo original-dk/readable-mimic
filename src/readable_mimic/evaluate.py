@@ -12,16 +12,19 @@ import mujoco
 import numpy as np
 import torch
 from . import data_transforms as transforms
-from .actor import Actor, actor_kwargs
+from .actor import load_actor
+from .actor import select_actor_weights as select_actor_weights
 from .config import load_config
 from .sim import CONTROL_DT, DomainRandomizationConfig
 from .env import TrackingEnv
 from .fixed_dr import load_dr
+from .func_encoder import FuncEncoder, HEIGHT_SCAN_SHAPE, reference_goal_command
 from .kinematics import Kinematics
 from .motion import ReferenceMotion
 from .robot import get_robot
 from .task import MAX_STEP_REWARD, RewardConfig, TrackingTask
 from .rotations import mat_to_quat
+from .terrain import height_scan
 
 if sys.platform.startswith("linux") and (not os.environ.get("DISPLAY")):
     os.environ.setdefault("MUJOCO_GL", "egl")
@@ -30,6 +33,7 @@ if sys.platform.startswith("linux") and (not os.environ.get("DISPLAY")):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", "--ckpt", required=True)
+    parser.add_argument("--func-encoder", help="Use a supervised task encoder with this checkpoint's frozen decoder.")
     parser.add_argument("--output-dir", default="videos", help="One MP4 per selected trajectory.")
     parser.add_argument("--config", default="config.json")
     parser.add_argument("--dr", help="Fixed DR JSON, shared with deployment playback.")
@@ -83,17 +87,6 @@ def load_evaluation_motion(motion_dir, robot, kinematics, device, requested_moti
         files = ReferenceMotion.find_files(motion_dir, robot)
     indices = select_motion_indices([Path(path).stem for path in files], requested_motions)
     return ReferenceMotion([files[index] for index in indices], kinematics, device, loader or robot.load_motion)
-
-
-def select_actor_weights(checkpoint):
-    average = checkpoint.get("actor_average")
-    if average is not None and int(average["n_averaged"]) > 0:
-        return {
-            name.removeprefix("module."): value
-            for name, value in average.items()
-            if name.startswith("module.")
-        }
-    return checkpoint["actor"]
 
 
 def sample_start_frame(motion, clip_index, start_frame=None):
@@ -184,6 +177,7 @@ def render_motion(
     output_path,
     native_renderer=None,
     start_frame=None,
+    func_encoder=None,
 ):
     command_frame_offsets = torch.arange(1, command_frames + 1, device=env.device)
     env_indices = torch.tensor([0], device=env.device)
@@ -211,10 +205,14 @@ def render_motion(
     clip_start = int(motion.clip_start[clip_index])
     with writer_context as writer:
         for step_index in range(steps):
-            command = transforms.compute_command(
-                env.motion_frame_index, command_frame_offsets, motion,
-            )
-            action = actor(history, command)
+            if func_encoder is None:
+                command = transforms.compute_command(env.motion_frame_index, command_frame_offsets, motion)
+                action = actor(history, command)
+            else:
+                state = env.state()
+                goal = reference_goal_command(state, env.motion_frame_index, motion)
+                scan = height_scan(state, env.robot_description.terrain_boxes, HEIGHT_SCAN_SHAPE)
+                action = actor.decode(history, func_encoder(history, goal, scan)).clamp(-20, 20)
             transition = env.step(action)
             reward_sum += transition["reward"].sum()
             robot_state = env.state()
@@ -337,17 +335,14 @@ def main(argv=None):
     if terrain_evaluation is not None:
         print("Terrain evaluation " + json.dumps(terrain_evaluation), flush=True)
     history_length, command_frames = (actor_config["hist"], actor_config["goal_frames"])
-    actor = Actor(
-        transforms.compute_observation_dim(robot.num_joints),
-        transforms.compute_command_dim(robot.num_joints, command_frames),
-        robot.num_joints,
-        history_length=history_length,
-        encoder_hidden_dims=tuple(map(int, actor_config["enc_hidden"].split(","))),
-        decoder_hidden_dims=tuple(map(int, actor_config["dec_hidden"].split(","))),
-        **actor_kwargs(actor_config, robot),
-    ).to(config.device)
-    actor.load_state_dict(select_actor_weights(checkpoint))
-    actor.eval()
+    actor = load_actor(checkpoint, robot, config.device)
+    func_encoder = None
+    if arguments.func_encoder:
+        if actor.ref_joint_pos_offset is not None:
+            raise ValueError("Task encoder evaluation requires an Actor with pi_ref_skip=false")
+        saved = torch.load(arguments.func_encoder, map_location="cpu", weights_only=True)
+        func_encoder = FuncEncoder(**saved["architecture"]).to(config.device).eval()
+        func_encoder.load_state_dict(saved["func_encoder"])
     task = TrackingTask(kinematics, motion, RewardConfig(**config.reward), robot.terrain_boxes)
     env = TrackingEnv(
         config.simulation,
@@ -369,6 +364,8 @@ def main(argv=None):
     def export(renderer=None, render_data=None, ghost=None, native_renderer=None):
         for clip_index in range(len(motion.names)):
             suffix = "" if arguments.terrain_variant is None else f".variant{arguments.terrain_variant}"
+            if func_encoder is not None:
+                suffix += ".func_encoder"
             output_path = output_directory / (motion.names[clip_index] + suffix + ".mp4")
             render_motion(
                 env,
@@ -385,6 +382,7 @@ def main(argv=None):
                 output_path,
                 native_renderer=native_renderer,
                 start_frame=arguments.start_frame,
+                func_encoder=func_encoder,
             )
             print(f"Saved {output_path.resolve()}", flush=True)
 
