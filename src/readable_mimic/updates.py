@@ -282,7 +282,8 @@ class TrainingUpdates:
 
     def update_world_model(self):
         windows = self.buffer.sample_windows(self.config.wm_batch)
-        windows["terrain_boxes"] = self.motion.terrain_bank.for_frames(windows["motion_frame_index"])
+        # The rollout stays on its starting map, including steps masked after a reset.
+        windows["terrain_boxes"] = self.motion.terrain_bank.for_frames(windows["motion_frame_index"][:, :1])
         if self.mirror is not None:
             windows = self.mirror_windows(windows, int(self.config.wm_batch * self.config.wm_mirror))
         self.timer.record("world_model_prepare")

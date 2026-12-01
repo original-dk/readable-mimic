@@ -1,4 +1,4 @@
-"""Fixed-size GPU replay buffer of simulator transitions, laid out as (time, env)."""
+"""Fixed-size replay buffer of simulator transitions, laid out as (time, env)."""
 
 from __future__ import annotations
 from . import data_transforms as transforms
@@ -36,13 +36,15 @@ class ReplayBuffer:
         window_length,
         history_length,
         action_delay=False,
+        storage_device=None,
     ):
         self.capacity, self.num_envs, self.device = (capacity, num_envs, device)
+        self.storage_device = torch.device(storage_device or device)
         self.fields = fields(num_joints, xi_dim, action_delay)
         self.data = {}
         for field_name, (shape, dtype) in self.fields.items():
             storage_shape = (capacity, num_envs) + ((shape,) if isinstance(shape, int) else shape)
-            self.data[field_name] = torch.zeros(storage_shape, dtype=dtype, device=device)
+            self.data[field_name] = torch.zeros(storage_shape, dtype=dtype, device=self.storage_device)
         self.write_index, self.size = (0, 0)
         self.window_length = window_length
         self.window_offsets = torch.arange(window_length, device=device)
@@ -60,6 +62,21 @@ class ReplayBuffer:
     def _row(self, ages: torch.Tensor) -> torch.Tensor:
         return (self.write_index - self.size + ages) % self.capacity
 
+    def _sample(self, names, rows, env_indices):
+        if self.storage_device.type == "cpu" and rows.is_cuda:
+            # Transfer one index array and gather contiguous transition rows on the host.
+            indices = rows * self.num_envs + env_indices
+            flat_indices = indices.flatten().cpu()
+            sampled = {}
+            for name in names:
+                data = self.data[name]
+                selected = data.flatten(0, 1).index_select(0, flat_indices)
+                sampled[name] = selected.reshape(indices.shape + data.shape[2:]).to(rows.device)
+            return sampled
+        rows = rows.to(self.storage_device)
+        env_indices = env_indices.to(self.storage_device)
+        return {name: self.data[name][rows, env_indices].to(self.device) for name in names}
+
     def sample_windows(self, batch_size: int):
         window_length = self.window_length
         "k-step windows; returns dict of (B, k, ...) tensors and a validity mask (B, k)."
@@ -68,20 +85,18 @@ class ReplayBuffer:
         ages = start_ages.unsqueeze(-1) + self.window_offsets
         rows = self._row(ages)
         window_env_indices = env_indices.unsqueeze(-1).expand_as(rows)
-        windows = {
-            key: self.data[key][rows, window_env_indices]
-            for key in (
-                "state",
-                "next_state",
-                "action",
-                "last_action",
-                "xi",
-                "transition_cut",
-                "motion_frame_index",
-            )
-        }
+        names = (
+            "state",
+            "next_state",
+            "action",
+            "last_action",
+            "xi",
+            "transition_cut",
+            "motion_frame_index",
+        )
         if "previous_target" in self.data:
-            windows["previous_target"] = self.data["previous_target"][rows, window_env_indices]
+            names += ("previous_target",)
+        windows = self._sample(names, rows, window_env_indices)
         cut_mask = windows["transition_cut"].float()
         mask = torch.cumprod(
             torch.cat((torch.ones(batch_size, 1, device=self.device), 1 - cut_mask[:, :-1]), -1), -1
@@ -96,13 +111,12 @@ class ReplayBuffer:
 
     def starts_at(self, ages: torch.Tensor, env_indices: torch.Tensor):
         row_indices = self._row(ages)
-        episode_step = self.data["episode_step"][row_indices, env_indices].long()
-        history_rows = self._row(transforms.compute_history_ages(ages, episode_step, self.history_lookback))
-        fields = ("state", "last_action", "xi", "motion_frame_index")
-        start = {field: self.data[field][row_indices, env_indices] for field in fields}
-        for field in ("init_root", "init_f"):
-            start[field] = self.data[field][row_indices, env_indices]
-        history = {field: self.data[field][history_rows, env_indices[:, None]] for field in fields}
+        history_fields = ("state", "last_action", "xi", "motion_frame_index")
+        start_fields = history_fields + ("init_root", "init_f", "episode_step")
         if "previous_target" in self.data:
-            start["previous_target"] = self.data["previous_target"][row_indices, env_indices]
+            start_fields += ("previous_target",)
+        start = self._sample(start_fields, row_indices, env_indices)
+        episode_step = start.pop("episode_step").long()
+        history_rows = self._row(transforms.compute_history_ages(ages, episode_step, self.history_lookback))
+        history = self._sample(history_fields, history_rows, env_indices[:, None])
         return (start, history)

@@ -38,7 +38,7 @@ class GenesisSim:
         )
         self.ground = self.scene.add_entity(gs.morphs.Plane())
         from .terrain import add_genesis_boxes
-        self.terrain_entities = add_genesis_boxes(self.scene, robot.terrain_boxes)
+        self.terrain_entities = add_genesis_boxes(self.scene, robot.terrain_boxes, visualization=False)
         self.robot = self.scene.add_entity(gs.morphs.MJCF(file=robot.mjcf_path, align=False))
         self.scene.build(n_envs=num_envs, env_spacing=(0.0, 0.0))
         joints = [self.robot.get_joint(name) for name in robot.joint_names]

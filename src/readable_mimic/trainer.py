@@ -143,6 +143,7 @@ class Trainer:
             window_length=config.wm_window,
             history_length=config.hist,
             action_delay=self.robot.has_action_delay,
+            storage_device="cpu" if getattr(config, "replay_on_cpu", False) else self.device,
         )
         self.observation_history = torch.zeros(
             config.num_envs, config.hist, self.observation_dim, device=self.device

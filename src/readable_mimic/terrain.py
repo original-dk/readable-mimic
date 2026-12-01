@@ -115,7 +115,7 @@ def boxes_spec(boxes):
     return spec
 
 
-def add_genesis_boxes(scene, boxes):
+def add_genesis_boxes(scene, boxes, *, visualization=True):
     import genesis as gs
 
     return [
@@ -125,6 +125,8 @@ def add_genesis_boxes(scene, boxes):
                 quat=box[3:7] if len(box) == 10 else (1, 0, 0, 0),
                 size=box[7:] if len(box) == 10 else tuple(2 * x for x in box[3:]),
                 fixed=True,
+                batch_fixed_verts=False,
+                visualization=visualization,
             )
         )
         for box in boxes

@@ -668,6 +668,8 @@ Actor 和 Critic 使用 motion 输入。WM 根据 motion 帧查询 17×11 局部
 
 `config.json` 的 `motion_dir` 只列平地动作目录，沿用原来的 CSV 加载流程。
 `terrain_manifest` 单独指定 PHP 动作和地形的匹配关系，PHP 动作从 manifest 同级的 `motions/` 读取。
+配置了地形 manifest 时，FP32 replay 默认存于主内存，采样批次送回训练设备。
+可在配置里设置 `"replay_on_cpu": false` 将 replay 存在 GPU 上。
 准备工具只更新 manifest 路径。
 `data/` 不随 Git 提交，训练机需要配置中的 LAFAN1、BONES-SEED 和 PHP 数据。若缺少 G1 XML/标准网格，一键工具会从项目原有数据源补齐
 （需要联网），已有可用模型则直接复用；不必手动复制本地生成的 ready 数据。
