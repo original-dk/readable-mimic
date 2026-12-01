@@ -182,5 +182,11 @@
     "reset_tail": 50
   },
   "compile_actor_step": true,
-  "terrain_manifest": "data/php_parkour_ready/terrain_manifest.json"
+  "terrain_manifest": "data/php_parkour_ready/terrain_manifest.json",
+  "height_scan_noise": {
+    "uniform": 0.1,
+    "episode_bias": 0.05,
+    "unknown_fraction": [0.0, 0.45],
+    "unknown_probability": 0.5
+  }
 }

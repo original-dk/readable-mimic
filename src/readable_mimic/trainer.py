@@ -69,6 +69,7 @@ class Trainer:
             raise ValueError("Training motion files must exactly match terrain_manifest order")
         scenes = self.robot.terrain_scenes or (self.robot.terrain_boxes,) * len(self.motion.files)
         self.motion.terrain_bank = TerrainBank(self.motion, scenes)
+        self.motion.height_scan_noise = config.height_scan_noise
         self.xi_dim = compute_xi_dim(self.robot)
         self.joint_pos_offset_limits = joint_pos_offset_limits(self.robot, self.device)
         self.xi_center, self.xi_scale = transforms.compute_xi_normalization(
@@ -173,6 +174,7 @@ class Trainer:
             history_length=config.hist,
             action_delay=self.robot.has_action_delay,
             storage_device="cpu" if getattr(config, "replay_on_cpu", False) else self.device,
+            terrain_bias=self.func_encoder is not None,
         )
         self.observation_history = torch.zeros(
             config.num_envs, config.hist, self.observation_dim, device=self.device
@@ -270,7 +272,10 @@ class Trainer:
             if self.func_encoder is None:
                 self.actor.observation_normalizer.update(observation)
                 self.actor.command_normalizer.update(command)
-            policy_inputs = self.updates.policy_input(state, self.env.motion_frame_index, command)
+            policy_inputs = self.updates.policy_input(
+                state, self.env.motion_frame_index, command,
+                noisy=self.func_encoder is not None, height_bias=getattr(self.env, "terrain_bias", None),
+            )
             self.updates.timer.record("collect_prepare")
             action = self.updates.policy_action(self.observation_history, policy_inputs)
             action = (action + self.config.action_noise * torch.randn_like(action)).clamp(-20, 20)

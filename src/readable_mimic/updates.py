@@ -6,7 +6,7 @@ import torch
 from .task import MAX_STEP_REWARD
 from torch import nn
 from .grad_optimization import GradientOptimizationConfig, GradientStartSampler, capped_action_gradients
-from .func_encoder import reference_goal_command
+from .func_encoder import randomize_height_scan, reference_goal_command
 from .terrain import height_scan
 
 
@@ -121,12 +121,16 @@ class TrainingUpdates:
             state, motion_frame_index, normalized_xi, command, self.task, init_root, init_f, previous_target,
         )
 
-    def policy_input(self, state, frames, command, boxes=None):
+    def policy_input(self, state, frames, command, boxes=None, noisy=False, height_bias=None):
         if self.func_encoder is None:
             return command
         if boxes is None:
             boxes = self.motion.terrain_bank.for_frames(frames)
-        return torch.cat((reference_goal_command(state, frames, self.motion), height_scan(state, boxes)), -1)
+        scan = height_scan(state, boxes)
+        if noisy:
+            noise = getattr(self.motion, "height_scan_noise", {"uniform": 0., "episode_bias": 0.})
+            scan = randomize_height_scan(scan, noise, height_bias)
+        return torch.cat((reference_goal_command(state, frames, self.motion), scan), -1)
 
     def policy_action(self, history, inputs):
         if self.func_encoder is None:
@@ -237,7 +241,7 @@ class TrainingUpdates:
         if geometry is None:
             geometry = self.motion.terrain_bank.for_frames(motion_frame_index)
         if policy_inputs is None:
-            policy_inputs = self.policy_input(state, motion_frame_index, command, geometry)
+            policy_inputs = self.policy_input(state, motion_frame_index, command, geometry, noisy=noisy)
         action = self.policy_action(observation_history, policy_inputs)
         if action_perturbation is not None:
             action = action + action_perturbation
@@ -399,7 +403,10 @@ class TrainingUpdates:
         self.timer.record("actor_prepare")
         for step_index in range(self.horizon):
             perturbation = None
-            policy_inputs = self.policy_input(state, motion_frame_index, command, geometry)
+            policy_inputs = self.policy_input(
+                state, motion_frame_index, command, geometry,
+                noisy=True, height_bias=start.get("terrain_bias"),
+            )
             if capped:
                 perturbation = torch.zeros_like(last_action, requires_grad=True)
                 action_perturbations.append(perturbation)

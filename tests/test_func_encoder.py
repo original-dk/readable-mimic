@@ -1,10 +1,14 @@
+import json
 import math
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from readable_mimic import data_transforms as transforms
-from readable_mimic.func_encoder import FuncEncoder, reference_goal_command
+from readable_mimic.buffer import ReplayBuffer
+from readable_mimic.config import load_config
+from readable_mimic.func_encoder import FuncEncoder, randomize_height_scan, reference_goal_command
 from readable_mimic.sim import default_xi
 from readable_mimic.train_func_encoder import collect_rollout, fit_rollout, load_teacher
 
@@ -100,3 +104,63 @@ def test_bptt_reuses_replay_and_capped_actor_update(tiny_trainer, tmp_path):
     saved = torch.load(output, weights_only=True)
     assert saved["architecture"] == architecture
     assert saved["teacher_checkpoint"] == str(frozen_path.resolve())
+
+
+def test_height_scan_noise_and_missing_patch_match_v083_semantics():
+    clean = torch.zeros(128, 187)
+    bias = torch.full((128, 1), 0.03)
+    biased = randomize_height_scan(clean, {"uniform": 0.0, "episode_bias": 0.05}, height_bias=bias)
+    torch.testing.assert_close(biased, bias.expand_as(clean))
+
+    noisy = randomize_height_scan(clean, {"uniform": 0.1, "episode_bias": 0.05}, height_bias=bias)
+    delta = noisy - bias
+    assert (delta.abs() <= 0.100001).all()
+    assert delta.std() > 0.01
+
+    masked = randomize_height_scan(
+        clean, {"uniform": 0.0, "episode_bias": 0.0, "unknown_fraction": [0.25, 0.25]},
+    )
+    missing = masked == -4.0
+    assert 0.18 < float(missing.float().mean()) < 0.34
+    torch.testing.assert_close(masked[~missing], clean[~missing])
+
+    torch.testing.assert_close(
+        randomize_height_scan(clean, {"uniform": 0.0, "episode_bias": 0.0, "unknown_fraction": [0.0, 0.0]}),
+        clean,
+    )
+    torch.testing.assert_close(
+        randomize_height_scan(
+            clean, {"uniform": 0.0, "episode_bias": 0.0, "unknown_fraction": [0.25, 0.25], "unknown_probability": 0.0},
+        ),
+        clean,
+    )
+
+
+def test_height_scan_noise_compiles_with_finite_gradients():
+    clean = torch.zeros(4, 187, requires_grad=True)
+    noise = {"uniform": 0.1, "episode_bias": 0.05, "unknown_fraction": [0.2, 0.4]}
+    compiled = torch.compile(randomize_height_scan, backend="aot_eager", fullgraph=True)
+    randomized = compiled(clean, noise, height_bias=torch.zeros(4, 1))
+    assert (randomized == -4.0).any()
+    gradient = torch.autograd.grad(randomized.square().sum(), clean)[0]
+    assert torch.isfinite(randomized).all() and torch.isfinite(gradient).all()
+
+
+def test_replay_buffer_saves_terrain_bias_with_starts():
+    buffer = ReplayBuffer(3, 1, "cpu", 1, 1, window_length=1, history_length=1, terrain_bias=True)
+    transition = {name: torch.zeros((1, *storage.shape[2:]), dtype=storage.dtype)
+                  for name, storage in buffer.data.items()}
+    transition["terrain_bias"].fill_(0.04)
+    buffer.add(transition)
+    transition["terrain_bias"].zero_()
+    start, _ = buffer.starts_at(torch.tensor([0]), torch.tensor([0]))
+    torch.testing.assert_close(start["terrain_bias"], torch.tensor([[0.04]]))
+
+
+def test_config_validates_height_scan_noise(tmp_path):
+    base = json.loads(open("config.json", encoding="utf-8").read())
+    base["height_scan_noise"] = {"uniform": 0.1, "episode_bias": 0.05, "unknown_fraction": [0.5, 0.2]}
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps(base), encoding="utf-8")
+    with pytest.raises(ValueError, match="unknown_fraction"):
+        load_config(bad, restore_training_config=False)

@@ -14,7 +14,7 @@ from . import data_transforms as transforms
 from .actor import load_actor
 from .config import load_config, ObservationNoiseConfig
 from .env import TrackingEnv
-from .func_encoder import FuncEncoder, HEIGHT_SCAN_SHAPE, reference_goal_command
+from .func_encoder import FuncEncoder, HEIGHT_SCAN_SHAPE, randomize_height_scan, reference_goal_command
 from .kinematics import Kinematics
 from .motion import ReferenceMotion
 from .robot import get_robot
@@ -47,6 +47,7 @@ def create_php_env(config, teacher_config, num_envs, device):
         load_motion=loader,
     )
     motion.terrain_bank = TerrainBank(motion, robot.terrain_scenes)
+    motion.height_scan_noise = config.height_scan_noise
     task = TrackingTask(kinematics, motion, RewardConfig(**teacher_config["reward"]))
     return TrackingEnv(
         config.simulation, num_envs, robot, motion, task, device,
@@ -89,6 +90,9 @@ def collect_rollout(env, teacher, history, command_offsets, steps):
         histories[step] = history
         goals[step] = reference_goal_command(state, frames, motion)
         scans[step] = height_scan(state, motion.terrain_bank.for_frames(frames), HEIGHT_SCAN_SHAPE)
+        noise = getattr(motion, "height_scan_noise", None)
+        if noise is not None:
+            scans[step] = randomize_height_scan(scans[step], noise, getattr(env, "terrain_bias", None))
         latents[step] = latent
         transition = env.step(teacher.decode(history, latent).clamp(-20, 20))
         reward += transition["reward"].sum()

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,6 +21,7 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
     values = json.loads(path.read_text(encoding="utf-8"))
     values.setdefault("grad_optimization", {})
     values.setdefault("terrain_manifest", None)
+    values.setdefault("height_scan_noise", {"uniform": .1, "episode_bias": .05})
     values.setdefault("replay_on_cpu", bool(values["terrain_manifest"]))
     values.setdefault("ground_supported_reset", False)
     values.setdefault("reset_foot_clearance_cm", 3.0)
@@ -67,6 +69,7 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
             "num_threads",
             "motion_dir",
             "terrain_manifest",
+            "height_scan_noise",
             "replay_on_cpu",
             "ground_supported_reset",
             "reset_foot_clearance_cm",
@@ -94,6 +97,20 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
         values["grad_optimization"] = saved_config.get("grad_optimization", {})
     if values["terrain_manifest"] and values["simulator"] != "genesis":
         raise ValueError("Terrain manifests require Genesis")
+    noise = values["height_scan_noise"]
+    required = {"uniform", "episode_bias"}
+    if (
+        not required <= set(noise)
+        or set(noise) - required - {"unknown_fraction", "unknown_probability"}
+        or any(not math.isfinite(noise[k]) or noise[k] < 0 for k in required)
+    ):
+        raise ValueError("height_scan_noise requires nonnegative finite uniform and episode_bias")
+    bounds = noise.get("unknown_fraction", (0., 0.))
+    if len(bounds) != 2 or not all(math.isfinite(x) for x in bounds) or not 0 <= bounds[0] <= bounds[1] < 1:
+        raise ValueError("height_scan_noise.unknown_fraction must be [min,max] within [0,1)")
+    probability = noise.get("unknown_probability", 1.)
+    if not math.isfinite(probability) or not 0 <= probability <= 1:
+        raise ValueError("height_scan_noise.unknown_probability must be within [0,1]")
     config = SimpleNamespace(**values)
     from .grad_optimization import GradientOptimizationConfig
     gradient_config = GradientOptimizationConfig(**config.grad_optimization)

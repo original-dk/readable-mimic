@@ -5,7 +5,7 @@ from . import data_transforms as transforms
 import torch
 
 
-def fields(num_joints: int, xi_dim: int, action_delay=False) -> dict:
+def fields(num_joints: int, xi_dim: int, action_delay=False, terrain_bias=False) -> dict:
     out = {
         "state": (transforms.compute_state_dim(num_joints), torch.float32),
         "next_state": (transforms.compute_state_dim(num_joints), torch.float32),
@@ -22,6 +22,8 @@ def fields(num_joints: int, xi_dim: int, action_delay=False) -> dict:
     }
     if action_delay:
         out["previous_target"] = (num_joints, torch.float32)
+    if terrain_bias:
+        out["terrain_bias"] = (1, torch.float32)
     return out
 
 
@@ -37,10 +39,11 @@ class ReplayBuffer:
         history_length,
         action_delay=False,
         storage_device=None,
+        terrain_bias=False,
     ):
         self.capacity, self.num_envs, self.device = (capacity, num_envs, device)
         self.storage_device = torch.device(storage_device or device)
-        self.fields = fields(num_joints, xi_dim, action_delay)
+        self.fields = fields(num_joints, xi_dim, action_delay, terrain_bias)
         self.data = {}
         for field_name, (shape, dtype) in self.fields.items():
             storage_shape = (capacity, num_envs) + ((shape,) if isinstance(shape, int) else shape)
@@ -115,6 +118,8 @@ class ReplayBuffer:
         start_fields = history_fields + ("init_root", "init_f", "episode_step")
         if "previous_target" in self.data:
             start_fields += ("previous_target",)
+        if "terrain_bias" in self.data:
+            start_fields += ("terrain_bias",)
         start = self._sample(start_fields, row_indices, env_indices)
         episode_step = start.pop("episode_step").long()
         history_rows = self._row(transforms.compute_history_ages(ages, episode_step, self.history_lookback))
