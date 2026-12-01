@@ -701,6 +701,7 @@ UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis --locked \
 从第一阶段权重开始，沿用标准 Trainer 的 Genesis 采集、replay 起点采样、想象 rollout、
 跟踪奖励、软终止、Critic bootstrap 和 Actor 梯度优化。冻结原 Actor、WM 和 Critic，
 优化器只更新任务编码器。想象过程中按当前预测状态重算 Goal 和高度图。
+训练池只包含 `terrain_manifest` 中的 PHP motion。Goal、地形和 Critic 的参考输入都对应同一条 PHP clip。
 
 ```bash
 UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis --locked \

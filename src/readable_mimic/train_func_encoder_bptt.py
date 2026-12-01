@@ -1,4 +1,4 @@
-"""Train a task encoder through the standard motion training loop."""
+"""Train a task encoder on PHP through the standard motion training loop."""
 
 import argparse
 from pathlib import Path
@@ -19,6 +19,9 @@ def main(argv=None):
         parser.error("--iterations must be positive")
 
     config = load_config(args.config, restore_training_config=False)
+    if not config.terrain_manifest:
+        parser.error("PHP task encoder training requires terrain_manifest")
+    config.motion_dir = None
     config.resume = None
     if args.iterations is not None:
         config.iterations = args.iterations

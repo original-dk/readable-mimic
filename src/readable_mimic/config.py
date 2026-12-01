@@ -52,8 +52,8 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
         values["motion_dir"] = [str((path.parent / item).resolve()) for item in motion_directories]
     elif isinstance(motion_directories, str) and motion_directories.strip():
         values["motion_dir"] = str((path.parent / motion_directories).resolve())
-    else:
-        raise ValueError("motion_dir must be a directory string or a nonempty list of directories")
+    elif motion_directories is not None or not values["terrain_manifest"]:
+        raise ValueError("motion_dir must be a directory string or a nonempty list of directories, or null with terrain_manifest")
     for key in ("log_dir", "resume", "terrain_manifest"):
         if values[key] is not None:
             values[key] = str((path.parent / values[key]).resolve())
