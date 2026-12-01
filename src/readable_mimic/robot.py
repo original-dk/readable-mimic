@@ -57,10 +57,6 @@ class RobotSpec:
     terrain_motion_names: tuple[str, ...] = ()
 
     @property
-    def has_terrain(self):
-        return bool(self.terrain_boxes) or bool(self.terrain_scenes)
-
-    @property
     def num_joints(self) -> int:
         return len(self.joint_names)
 

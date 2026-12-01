@@ -606,110 +606,6 @@ world model 与 critic。验证时应固定物理延迟分布、数据集和训�
 检查多步预测误差、梯度稳定性、跟踪质量和达到目标成功率所需的训练时间。
 
 
-### 固定楼梯接触条件训练与双来源评估
-
-```bash
-python tools/label_contacts.py --config config.stairs.json
-python -m readable_mimic.train --config config.stairs.json
-
-python -m readable_mimic.evaluate --config config.stairs.json --checkpoint runs/stairs_contact/last.pt --terrain-source geometry --start-frame 0 --ghost-base reference --seed 0 --output-dir videos/stairs_contact
-python -m readable_mimic.evaluate --config config.stairs.json --checkpoint runs/stairs_contact/last.pt --terrain-source lidar --start-frame 0 --ghost-base reference --seed 0 --output-dir videos/stairs_contact
-```
-
-两次评估使用同一个 checkpoint，分别输出 `reference.geometry.mp4/.json` 和 `reference.lidar.mp4/.json`，不会覆盖。
-JSON 记录所用的 terrain_source。省略 --terrain-source 时沿用 checkpoint 的训练来源。
-评估关闭额外扫描噪声和 episode 高度偏移；LiDAR 自身的测距噪声仍按保存的 lidar.noise_std 配置。
-比较时保持 seed、起点、DR 和仿真后端一致；可给两条命令都添加同一个 --dr dr.json。
-
-`policy_command="contact"` 启用接触条件输入；普通 config.json 继续使用原 motion command。
-actor 使用 5 帧本体历史（5×93）、9×7 局部高度扫描（63）、九个接触目标（27）和 goal（3），合计 558 维。
-无效或超出局部范围的接触目标置零，不再输入未来参考关节姿态，也不使用 ref action skip。
-critic 使用当前无噪声本体状态、基座线速度、17×11 扫描、参考运动学、九个参考身体位置与接触标志，
-另保留 xi 和延迟目标误差；当前配置为 453 维。
-WM 使用原动力学状态、当前 action、xi、延迟目标误差和 17×11 扫描，当前配置为 357 维。
-两种来源使用相同的扫描接口、10 cm 网格、基座 yaw 坐标和相对基座高度，不改变 actor 权重或输入维度。
-
-#### 训练默认 geometry
-
-config.stairs.json 默认 `terrain_source="geometry"`，直接从当前固定楼梯几何获取局部高度。
-训练不创建雷达或点云地图，也不为 replay 分配地图快照。WM/critic 和 imagined rollout 按当前/预测位姿重新查询干净几何。
-仅 actor 扫描使用 `height_scan_noise.uniform=0.1`（每格每步均匀 ±0.1 m）和
-`height_scan_noise.episode_bias=0.05`（每次 reset 采样一个 ±0.05 m 的整幅高度偏移，episode 内固定）。
-参考论文表 S2 的 tracker 扫描扰动和 Z 漂移范围；这里仅实现扫描高度随机化，并未实现完整里程计延迟/漂移模型。
-`height_scan_noise.unknown_fraction=[0.0,0.45]` 在训练时随机遮掉连续矩形区域，目标面积比例在该范围采样；
-`unknown_probability=0.5` 让约一半的训练命令保留完整扫描，另一半施加缺失增强。
-离散网格的实际缺失比例可能略有不同。缺失值与 LiDAR 一样编码为 -4 m，且不叠加高度噪声或偏移。
-这是针对当前模拟 LiDAR 缺失输入的廉价增强，不是论文明确给出的训练设置，也不是精确雷达可见性模型。
-WM/critic 仍读取干净几何，评估不施加这种人工遮挡；[0,0] 可关闭。
-仅有小幅高度噪声的几何 checkpoint 不保证能直接迁移到存在大量未知单元的 LiDAR 输入，需重新训练或续训验证。
-
-高度偏移与 transition 一起存入 replay，imagined rollout 延用采样起点所属 episode 的偏移，每步重新采样逐格噪声。
-普通 proprioception 噪声仍按原配置。两个幅度均设为 0 可关闭扫描随机化。
-
-接触版 geometry/lidar 具有相同网络输入格式，可以选择切换来源续训，replay 仍按原逻辑重新收集；
-切换后的感知分布不同，性能需要重新评估。旧 motion-command checkpoint 不能当作接触命令 checkpoint 续训。
-训练保持 29 关节、既有 actor 网络、tracking 奖励、梯度优化和随机起点策略；
-并未实现论文 PPO、逆向课程或 Stage-2 planner。
-`contact_goal_lookahead_s` 默认固定 1.0 秒，可配置在 [0.5,1.5] 秒。
-reset 水平平移和 roll/pitch 扰动为 0，yaw 为 ±0.02 rad，根高度 ±0.005 m，关节初始角 ±0.02 rad。
-随机起点不按支撑标签筛选，腾空帧也可初始化；参考接触标签仍用于接触奖励。
-
-#### lidar 感知验证
-
-`--terrain-source lidar` 评估时使用头部 LiDAR → 射线首次命中点云 → 3 cm 地图 → 局部扫描。
-也可以把训练配置的 terrain_source 改成 lidar 做感知训练消融；该模式计算和存储开销较大。
-传感器安装在 head_link，局部偏移 [0,0,0.56] m；该模型 head_link 原点低于头顶。
-传感器坐标系 FOV 为水平 360°、垂直 [-7°,52°]，每次 20000 条射线、10 Hz、量程 0.1–6 m。
-视场与典型点率依据 [Livox MID-360 官方规格](https://www.livoxtech.com/mid-360/specs)。
-安装旋转 `rotation_rpy_deg=[180,30,0]` 是本项目为向下观察选择的外参，不是已核实的论文安装外参。
-这是虚拟扫描模式，不是 MID-360 的精确光学/时序仿真。
-
-当前射线后端支持静态平面和轴对齐 box，前方表面会遮挡后方表面；尚未模拟机器人自身遮挡。
-使用仿真位姿作为理想里程计，点云融合至逐环境 6×3 m 地图；reset 清空对应环境地图，出界后重新建图。
-暂用几何融合和 9 cm 邻域最小值填补，仍无观测证据的单元保持未知，不用几何真值补齐。
-未知值在模型扫描输入中编码为 -4 m，查询同时返回有效标志供后续 planner 使用。
-未实现论文 DLIO、学习式不确定性融合或多层梯子保护先验，不能视为完整论文感知复现。
-`ElevationMap.integrate` 是点云入口，`grid_filter` 是后续学习式过滤接口。
-
-LiDAR 训练时，replay 保存每条 transition 的 187 个 FP16 世界高度（NaN 表示未知）和 5 维 FP32 锚点；
-4096 环境、1000 步 buffer 的额外存储约 1.50 GiB。NaN 在扫描查询中转换成有限哨兵值，不直接进入网络。
-imagined rollout 只查询采样起点的感知地图快照，不读取未来测量或实时地图。
-
-头部雷达和射线预览：
-```bash
-python tools/play_motion.py --scene assets/acp_stairs/scene.xml --motion assets/acp_stairs/reference.npz --lidar --loop
-```
-蓝色圆柱为可视化传感器，不额外增加质量；绿色线为命中，淡蓝线为未命中，红点为回波。
-仅抽样显示最多 64 条射线，实际测量使用配置中的全部射线。
-ONNX 导出保存训练来源与 LiDAR 配置，MuJoCo 播放也支持 `--terrain-source geometry|lidar`。
-
-接触标注需按最终楼梯/机器人运行 tools/label_contacts.py 重新生成，加载时校验机器人、轨迹哈希与场景参数。
-工具只使用碰撞几何，检查距离见证点位于地形表面，容差 15 mm、允许穿透 5 mm、
-身体原点速度 ≤0.3 m/s，最短接触段 0.2 s。未来 1.5 s 内选最早有效段，以段起始地形点作为目标。
-这是几何接触近似，不是力传感真值；成功上楼和落脚仍需物理评估。
-
-#### 编译与感知性能
-
-楼梯配置保留 `compile_actor=false`，使涉及全身 FK 的 reward 路径使用 eager，绕开之前的 Triton 反向内核问题。
-`compile_actor_step=true` 独立编译 actor 步进、policy surrogate 和 critic 特征；`compile_world_model=true` 保留 WM 编译。
-独立步进做过 CPU AOT 梯度一致性检查，实际 CUDA/Triton 仍需在训练 GPU 验证；若失败可将 compile_actor_step 设为 false。
-
-LiDAR 路径只计算安装点 FK 链，按 lidar.batch_size（默认 128）分批，移除了逐批 recenter GPU 同步；
-7×7 填补用等价的两次一维过滤，局部 reset 只更新对应快照。
-profile_speed=true 时 collect_lidar_ms 单独统计感知更新；reset 的重新测量计入 collect_finalize_ms。
-CPU 4 线程、128 环境、20000 射线对照：扫描约 1724 → 973 ms，掩码一致、高度在 1e-6 内一致；不代表 GPU 整轮提速。
-可独立测量 GPU 感知开销：
-```bash
-python tools/benchmark_lidar.py --config config.stairs.json --device cuda --num-envs 4096 --batch-size 128
-```
-
-LiDAR 评估很早失败时，可加入 `--scan-diagnostics`。它在第一帧输出并保存已知覆盖率、
-扫描归一化幅度、动作最大值及动作与几何输入对照的差异。
-`diagnostic_only_oracle_fill_delta_vs_geometry_l2` 仅用于离线归因：将未知格替换为几何值后比较动作，
-该对照动作从不送入物理控制，不是 LiDAR 模式的输入补齐或回退。
-如果原动作差异大、该对照差异接近零，说明缺失格编码比已知区域测量误差更值得优先排查。
-
-
 ### PHP Parkour 原始动作/地形播放
 
 已下载的压缩包位于 data/php_parkour。先解压目标 bundle，再直接播放原始 motion NPZ：
@@ -727,7 +623,7 @@ bundle 可选 locomotion、low-step、high-step、low-climb-76、high-climb-76�
 motion-matching 的 database *.bin 是另一种数据库格式，不通过此播放器加载。
 上游格式说明：https://github.com/amazon-far/php_parkour/blob/main/motion_matching/README.md
 
-原始 PHP 目录不能直接替换 config.stairs.json 的 motion_dir；使用下方一键准备生成训练格式和地形绑定。
+先用下方的一键准备流程生成 PHP 训练数据和 terrain_manifest。
 现有虚拟 LiDAR 后端只支持轴对齐地形，PHP 多地形目前使用 geometry 输入，旋转地形播放暂不使用 --lidar。
 
 ### PHP Parkour 一键准备、播放和训练
@@ -739,14 +635,14 @@ UV_PROJECT_ENVIRONMENT=.venv-retarget uv run --extra retarget python tools/prepa
 ```
 
 自动完成解压 → 轨迹修复及重试 → 全变体穿透检查 → 独立碰撞检查 → 接触标注 →
-生成 `data/php_parkour_ready/` 和 `config.php_parkour.json` → 通过实际训练数据加载器检查 actor、WM、critic 输入。
+生成 `data/php_parkour_ready/` → 通过 `config.json` 检查联合训练的 actor、WM、critic 输入。
 无需图形界面；CPU 并行数默认最多 8，可加 `--workers 4`。中断后重新执行同一条命令，复用已验证结果。
 
 准备完成后，直接播放或开始联合训练：
 
 ```bash
 python tools/play_motion.py --php --loop
-UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis python -m readable_mimic.train --config config.php_parkour.json
+UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis python -m readable_mimic.train
 ```
 
 有桌面的电脑也可以在准备命令末尾加 `--play`，完成后自动打开示例播放器。
@@ -764,31 +660,29 @@ UV_PROJECT_ENVIRONMENT=.venv-retarget uv run --extra retarget python tools/prepa
 不会静默删除。`data/php_parkour_ready/motions/` 中每条训练 motion 都有独立的配套 terrain NPY，
 可用 `--motion` 播放任意一条。当前本地结果有 14 条需复查，并不代表所有参考动作都已完全无穿透或动力学可行。
 
-Genesis 在一次构建中使用异构 box 槽位，把每条 motion 对应的地形分配给固定环境组；
-4096 环境重复覆盖这些组合，reset 在对应 motion 内采样起点。模型排名的 reset 也限制在各自 motion 内。
-actor、WM、critic 的扫描均查询该样本的地形；replay 根据已保存的 motion 帧恢复地形，WM 镜像增强同时镜像 box。
-训练接口及输入维度保持现有接触策略设计。准备流程已在 CPU 验证，4096 环境的 Genesis/CUDA 运行性能需在训练服务器验证。
+Genesis 在构建时把不同地图和无 box 的平地放到一张共享训练场中。
+每次 reset 从全动作库抽取起点，再按该 motion 的地图偏移摆放机器人。
+仿真状态回到 motion 原坐标后再交给奖励、replay 和 WM。环境越出所属区块时提前结束该 episode。
+平地和 PHP 共用同一个动作策略。平地 clip 的 box 列表为空，PHP clip 使用 manifest 中的 box。
+Actor 和 Critic 使用 motion 输入。WM 根据 motion 帧查询 17×11 局部高度扫描，镜像增强同时镜像 box。
 
-`config.php_parkour.json` 首次从楼梯配置生成；再次准备会保留其中的训练超参数，更新数据路径。
-`data/` 不随 Git 提交；服务器放好上述压缩包即可。若缺少 G1 XML/标准网格，一键工具会从项目原有数据源补齐
+`config.json` 的 `motion_dir` 只列平地动作目录，沿用原来的 CSV 加载流程。
+`terrain_manifest` 单独指定 PHP 动作和地形的匹配关系，PHP 动作从 manifest 同级的 `motions/` 读取。
+准备工具只更新 manifest 路径。
+`data/` 不随 Git 提交，训练机需要配置中的 LAFAN1、BONES-SEED 和 PHP 数据。若缺少 G1 XML/标准网格，一键工具会从项目原有数据源补齐
 （需要联网），已有可用模型则直接复用；不必手动复制本地生成的 ready 数据。
-当前多地形训练使用 Genesis + geometry。策略评估一次选择一条 motion，例如：
+当前多地形训练使用 Genesis 共享训练场。策略评估一次选择一条 motion，例如：
 
 ```bash
-UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis python -m readable_mimic.evaluate --config config.php_parkour.json --checkpoint runs/php_parkour/last.pt --motions low-step__forward_walk0.5s_step0.5s_motion --terrain-source geometry --output-dir videos/php_parkour
+UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis python -m readable_mimic.evaluate --config config.json --checkpoint runs/universal_motion_interface/last.pt --motions low-step__forward_walk0.5s_step0.5s_motion --output-dir videos/php_parkour
 ```
 
 评估其他地形变体，在上述命令加 `--terrain-variant 1`（可选 0–9）。它会加载该 motion 配套 NPY 的
-同一组 box 变体，同步切换物理场景和高度扫描，并在内存中按新场景重新标注参考接触目标。
+box 变体，切换物理场景并检查参考轨迹与新地形的接触和穿透。
 不会覆盖准备好的训练文件，也不会重新 IK 或修改参考 motion。显式指定变体时输出文件带
-`.variant1.geometry` 等后缀，避免覆盖默认结果；不指定参数时仍使用准备好的变体 0 和接触标注。
-
-将 `--terrain-source geometry` 换成 `--terrain-source lidar`，可用头部模拟雷达评估同一场景，
-也可与 `--terrain-variant` 同用。雷达支持 PHP 的旋转 box，以首次命中点云累积高度图；
-不会直接读取完整地形高度补齐不可见区域。接触目标仍来自参考标注，LiDAR 只替换局部高度感知。
+`.variant1` 等后缀，避免覆盖默认结果；不指定参数时仍使用准备好的变体 0 和接触标注。
 
 当前训练只使用变体 0，因此其他变体属于**已知动作上的地形泛化评估**，并非新动作或完整 planner 的泛化测试。
-接触目标仍由参考轨迹和新地形几何提供，属于给定参考接触指令的 tracker 测试。
 显式指定变体时，日志及结果 JSON 的 `terrain_evaluation` 记录变体、标注来源和参考轨迹在新场景中的穿透统计。
 其中 `geometry_changed_from_prepared` 标明几何是否真的不同；空地形的多个变体相同，换编号并不能测试泛化。
 `ref_geometry_clear_5mm` 只说明参考轨迹穿透不超过 5 mm；不保证有足够支撑或动力学可行。
@@ -950,18 +844,19 @@ uv run --extra retarget python tools/play_motion.py --motion data/php_parkour_re
 旧接触标注会删除；接入多地形训练前，需要为最终轨迹和对应变体重新生成接触标注，不能直接用当前固定楼梯的标签。
 一键准备流程已经包含此标注步骤；手动修复结束后可以直接运行一键准备，复用修复结果并补齐训练数据。
 
-PHP 配置通过 `self_collision_reset` 排除自穿透帧前后各 50 个训练帧（50 Hz，各 1 秒，包含边界）：
+联合训练先对全部 motion 使用 `self_collision_reset`，排除自穿透帧前后各 50 个训练帧（50 Hz，各 1 秒，包含边界）：
 
 ```json
 "self_collision_reset": {"enabled": true, "threshold_mm": 1.0, "margin_frames": 50}
 ```
 
-实际重置时统一调用 `ReferenceMotion.select_start_frames(candidates)`：合法候选保持原样，非法候选
-优先在原 bin 中随机选择合法帧；整个 bin 都非法时，在同一 motion 中选择，不会串到其他地形。
-普通采样、模型排序和失败采样仍负责提出候选，不各自实现自碰撞过滤。模型排序启用时保留其末尾预留长度。
+开启 `ground_supported_reset` 后，平地 CSV 还要通过脚底距地 ≤ 3 cm 的支撑检查和原有起点覆盖检查。
+PHP NPZ 的起点使用自碰撞和片尾过滤。模型排名跳过空区间，用每个区间的第一个合法帧评分，reset 从该区间的合法帧抽取。
+普通采样直接从有合法起点的区间抽取。未通过起点覆盖检查的平地 clip 退出训练起点池，源文件保持原样。
+显式训练起点仍由 `ReferenceMotion.select_start_frames(candidates)` 校验。
 actor 的 replay 想象起点和 WM 数据采样不受此功能限制，motion 轨迹也不截断；评估显式起点保持原样。
 第一次启动使用项目 MJCF 和 MuJoCo 检查源姿态（不等于 Genesis 过滤完全复现），
 结果按源姿态、fps、机器人 XML 和阈值缓存到 motion 目录的 `.self_collision_cache`；后续启动复用。
-若某条动作没有合法起点则报错。DR 扰动后的姿态不保证无碰撞；关闭 `enabled` 即恢复原候选起点。
+其余动作在合并过滤后没有合法起点时会报错。DR 扰动后的姿态不保证无碰撞。
 
 </details>

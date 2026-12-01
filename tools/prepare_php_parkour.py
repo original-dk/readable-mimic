@@ -15,7 +15,7 @@ from pathlib import Path
 from zipfile import BadZipFile
 
 import numpy as np
-from label_contacts import label_archive
+from readable_mimic.contact_labels import label_archive
 from play_motion import load_motion, load_terrain
 from refine_php_motions import native_path, write_json
 from unpack_php_parkour import BUNDLES, unpack
@@ -79,8 +79,7 @@ def prepare_clip(path, source, output):
                 metadata = json.loads(str(archive["metadata"]))
                 cached = (
                     metadata.get("preparation_identity") == identity
-                    and {"contact_flags", "contact_targets", "target_valid", "body_positions"}
-                    <= set(archive.files)
+                    and "contact_flags" in archive.files
                     and metadata.get("contact_motion_sha256")
                     == hashlib.sha256(np.ascontiguousarray(archive["qpos"]).tobytes()).hexdigest()
                 )
@@ -163,11 +162,11 @@ def validate_training_inputs(config, robot):
     import torch
 
     from readable_mimic import data_transforms as transforms
-    from readable_mimic.contact_inputs import attach_contact_inputs
     from readable_mimic.kinematics import Kinematics
     from readable_mimic.motion import ReferenceMotion
     from readable_mimic.sim import DomainRandomizationConfig, compute_xi_dim
     from readable_mimic.task import RewardConfig, TrackingTask
+    from readable_mimic.terrain import TerrainBank, terrain_motion_source
     from readable_mimic.world_model import WorldModel
 
     if config.robot != "g1":
@@ -175,28 +174,27 @@ def validate_training_inputs(config, robot):
     torch.set_num_threads(min(4, os.cpu_count() or 1))
     robot = replace(robot, domain_randomization=DomainRandomizationConfig(**config.domain_randomization))
     kinematics = Kinematics(robot, "cpu")
-    motion = ReferenceMotion.from_dir(config.motion_dir, robot, kinematics, "cpu")
+    files, loader, robot = terrain_motion_source(config.motion_dir, robot, config.terrain_manifest)
+    motion = ReferenceMotion(files, kinematics, "cpu", loader)
     if tuple(Path(p).name for p in motion.files) != robot.terrain_motion_names:
         raise ValueError("Prepared motion files and terrain manifest differ")
     if config.num_envs < len(motion.files):
         raise ValueError("num_envs must cover every fixed motion scene")
-    attach_contact_inputs(motion, robot, config)
+    motion.terrain_bank = TerrainBank(motion, robot.terrain_scenes)
     frames = motion.clip_start
     state = motion.ref_state(frames)
     action = torch.zeros(len(frames), robot.num_joints)
     xi = torch.zeros(len(frames), compute_xi_dim(robot))
-    command = transforms.compute_command(frames, torch.arange(1, config.goal_frames + 1), motion, state)
+    command = transforms.compute_command(frames, torch.arange(1, config.goal_frames + 1), motion)
     task = TrackingTask(kinematics, motion, RewardConfig(**config.reward))
     critic = transforms.compute_critic_input(
-        state, frames, xi, command, task, None, None, state[4] if robot.has_action_delay else None, action
+        state, frames, xi, command, task, None, None, state[4] if robot.has_action_delay else None
     )
     world_model = WorldModel(
         robot.num_joints,
         xi.shape[-1],
         use_last_action=robot.has_action_delay,
         hidden_dims=(8,),
-        scene_conditioned=True,
-        terrain_batched=True,
     )
     dynamics = world_model.inputs(
         state,
@@ -204,7 +202,7 @@ def validate_training_inputs(config, robot):
         action,
         xi,
         state[4] if robot.has_action_delay else None,
-        motion.terrain_bank.for_frames(frames),
+        terrain_boxes=motion.terrain_bank.for_frames(frames),
     )
     for name, values in (("actor command", command), ("critic", critic), ("world model", dynamics)):
         if not torch.isfinite(values).all():
@@ -250,7 +248,7 @@ def main():
     files = sorted(source.rglob("*_motion.npz"))
     if len(files) != 296:
         parser.error(f"Expected the five PHP bundles with 296 motions, found {len(files)}")
-    config_output = ROOT / "config.php_parkour.json"
+    config_output = ROOT / "config.json"
     if existing_refinement_valid(source, refined):
         print("Reusing verified refinement of all 296 motions.", flush=True)
     else:
@@ -291,30 +289,15 @@ def main():
         "needs_review": [e["file"] for e in entries if e["needs_review"]],
     }
     write_json(output / "terrain_manifest.json", manifest)
-    config_exists = config_output.exists()
-    config = json.loads(
-        (config_output if config_exists else ROOT / "config.stairs.json").read_text(encoding="utf-8")
-    )
+    config = json.loads(config_output.read_text(encoding="utf-8"))
     portable_output = Path(str(output).removeprefix("\\\\?\\"))
-    config.update(
-        scene_path=None,
-        terrain_manifest=os.path.relpath(portable_output / "terrain_manifest.json", ROOT),
-        motion_dir=os.path.relpath(portable_output / "motions", ROOT),
-        terrain_source="geometry",
-    )
-    if not config_exists:
-        config.update(log_dir="runs/php_parkour", resume=None, failure_reset_fraction=0.0)
-    # Drop the Windows extended-path prefix by storing portable paths relative to the repo root.
-    for key in ("motion_dir", "terrain_manifest"):
-        config[key] = config[key].replace("\\", "/")
+    config["terrain_manifest"] = Path(os.path.relpath(portable_output / "terrain_manifest.json", ROOT)).as_posix()
     write_json(config_output, config)
     from readable_mimic.config import load_config
     from readable_mimic.terrain import configure_scene
 
     checked = load_config(config_output, restore_training_config=False)
     configured_robot = configure_scene(get_robot("g1"), checked)
-    if tuple(e["file"] for e in entries) != configured_robot.terrain_motion_names:
-        raise ValueError("Prepared motion order differs from physics scene order")
     preflight = validate_training_inputs(checked, configured_robot)
     write_json(
         output / "ready.json",
@@ -330,7 +313,7 @@ def main():
     )
     print("Play: python tools/play_motion.py --php --loop", flush=True)
     print(
-        "Train: UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis python -m readable_mimic.train --config config.php_parkour.json",
+        "Train: UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis python -m readable_mimic.train",
         flush=True,
     )
     if args.play:

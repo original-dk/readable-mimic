@@ -65,6 +65,8 @@ def tiny_trainer(tmp_path, monkeypatch):
     config.device = "cpu"
     config.num_envs = 4
     config.motion_dir = str(tmp_path)
+    config.terrain_manifest = None
+    config.ground_supported_reset = False
     config.hist = 3
     config.goal_frames = 2
     config.horizon = 3
@@ -115,6 +117,7 @@ def tiny_trainer(tmp_path, monkeypatch):
             xi,
             trainer.xi_center,
             trainer.xi_scale,
+            terrain_boxes=trainer.motion.terrain_bank.for_frames(frames),
         )
         trainer.world_model.input_normalizer.update(inputs)
         trainer.world_model.output_normalizer.update(targets)
@@ -160,16 +163,17 @@ def test_separately_compiled_world_model_outputs_and_gradients(tiny_trainer):
     # CPU AOTAutograd checks both compiled graphs and their composed backward.
     compiled_rollout = torch.compile(updates.world_model_rollout, backend="aot_eager", fullgraph=True, dynamic=False)
     compiled_loss = torch.compile(updates.world_model_loss, backend="aot_eager", fullgraph=True, dynamic=False)
+    terrain = tiny_trainer.motion.terrain_bank.for_frames(windows["motion_frame_index"])
     for _ in range(2):
         expected_states = updates.world_model_rollout(
-            windows["state"], windows["action"], windows["last_action"], windows["xi"]
+            windows["state"], windows["action"], windows["last_action"], windows["xi"], terrain_boxes=terrain
         )
         expected_loss, expected_error = updates.world_model_loss(
             expected_states, windows["next_state"], windows["mask"]
         )
         expected_gradients = torch.autograd.grad(expected_loss, tuple(world_model.parameters()))
         actual_states = compiled_rollout(
-            windows["state"], windows["action"], windows["last_action"], windows["xi"]
+            windows["state"], windows["action"], windows["last_action"], windows["xi"], terrain_boxes=terrain
         )
         actual_loss, actual_error = compiled_loss(actual_states, windows["next_state"], windows["mask"])
         actual_gradients = torch.autograd.grad(actual_loss, tuple(world_model.parameters()))

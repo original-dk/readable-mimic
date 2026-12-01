@@ -89,14 +89,10 @@ def create_model(settings, model_path):
     return model
 
 
-def play(model_path, motions="all", duration=30.0, seed=0, headless=False, mjcf_path=None, dr_path=None, terrain_source=None):
+def play(model_path, motions="all", duration=30.0, seed=0, headless=False, mjcf_path=None, dr_path=None):
     path = Path(model_path).resolve()
     print(f"Loading deployment bundle: {path}", flush=True)
     settings = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
-    if terrain_source is not None:
-        if terrain_source not in ("geometry", "lidar") or settings.get("policy_command", "motion") != "contact":
-            raise ValueError("Terrain source override requires a contact policy and geometry/lidar")
-        settings["terrain_source"] = terrain_source
     print("Loading motion reference into memory...", flush=True)
     with np.load(path.parent / settings["motion_file"], allow_pickle=False) as archive:
         motion = {name: archive[name] for name in archive.files}
@@ -140,11 +136,6 @@ def play(model_path, motions="all", duration=30.0, seed=0, headless=False, mjcf_
     previous_target = np.zeros(len(joint_qpos_indices), dtype=np.float64)
     delay_steps = int(dr["action_delay_ms"] / 5)
     last_action = np.zeros(len(joint_qpos_indices), dtype=np.float32)
-    lidar = None
-    if settings.get("policy_command", "motion") == "contact" and settings.get("terrain_source", "lidar") == "lidar":
-        from .lidar import NativeLidar
-        lidar = NativeLidar(model, data, settings)
-
     def get_observation(frame):
         base = data.qpos[base_qpos_indices]
         return compute_observation(
@@ -173,8 +164,6 @@ def play(model_path, motions="all", duration=30.0, seed=0, headless=False, mjcf_
         last_action.fill(0)
         previous_target[:] = data.qpos[joint_qpos_indices]
         mujoco.mj_forward(model, data)
-        if lidar is not None:
-            lidar.reset(data.qpos[base_qpos_indices[:3]])
         observation_history = np.repeat(
             get_observation(frame)[None, None, :], settings["history_length"], axis=1
         )
@@ -209,16 +198,9 @@ def play(model_path, motions="all", duration=30.0, seed=0, headless=False, mjcf_
                 if viewer is not None and (not viewer.is_running()):
                     return summaries
                 wall_start = time.perf_counter()
-                terrain_scan = None
-                if lidar is not None:
-                    terrain_scan = lidar.scan(data.qpos[base_qpos_indices[:3]], rotation_matrix(data.qpos[base_qpos_indices[3:]]))
                 policy_inputs = {
                     "observation_history": observation_history.astype(np.float32),
-                    "command": compute_command(
-                        motion, frame, end, settings["command_frames"], settings=settings,
-                        base_pos=data.qpos[base_qpos_indices[:3]],
-                        base_rotation=rotation_matrix(data.qpos[base_qpos_indices[3:]]), terrain_scan=terrain_scan,
-                    ),
+                    "command": compute_command(motion, frame, end, settings["command_frames"]),
                 }
                 action = policy.run(["action"], policy_inputs)[0][0]
                 if not np.isfinite(action).all():
@@ -249,10 +231,6 @@ def play(model_path, motions="all", duration=30.0, seed=0, headless=False, mjcf_
                 )
                 if viewer is not None:
                     mujoco.mj_kinematics(model, data)
-                    if lidar is not None:
-                        from .lidar import draw_lidar
-                        with viewer.lock():
-                            draw_lidar(viewer.user_scn, lidar)
                     viewer.sync(state_only=True)
                 if done:
                     frame, observation_history = reset(start, end)
@@ -269,7 +247,6 @@ def play(model_path, motions="all", duration=30.0, seed=0, headless=False, mjcf_
                         time.sleep(remaining)
             wall_seconds = time.perf_counter() - playback_start
             summary = {
-                "terrain_source": settings.get("terrain_source", "none"),
                 "motion": name,
                 "policy_steps": steps,
                 "physics_steps": steps * settings["decimation"],
@@ -298,10 +275,9 @@ def main():
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--mjcf", help="Override the bundle MJCF path after moving assets")
     parser.add_argument("--dr", help="Fixed DR JSON, e.g. --dr dr.json")
-    parser.add_argument("--terrain-source", choices=("geometry", "lidar"))
     args = parser.parse_args()
     try:
-        play(args.model, args.motions, args.duration, args.seed, args.headless, args.mjcf, args.dr, args.terrain_source)
+        play(args.model, args.motions, args.duration, args.seed, args.headless, args.mjcf, args.dr)
     except KeyboardInterrupt:
         print("\nPlayback interrupted.", flush=True)
     else:

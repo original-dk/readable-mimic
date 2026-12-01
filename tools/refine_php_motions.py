@@ -24,7 +24,7 @@ from play_motion import load_motion, load_terrain
 from scipy import sparse
 from scipy.sparse.linalg import spsolve
 
-from readable_mimic.contact_inputs import CONTACT_BODIES
+from readable_mimic.contact_labels import CONTACT_BODIES
 from readable_mimic.robot import get_robot
 
 ROOT = Path(__file__).resolve().parents[1]

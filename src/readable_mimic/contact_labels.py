@@ -12,8 +12,15 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-from readable_mimic.contact_inputs import CONTACT_BODIES
 from readable_mimic.terrain import add_boxes
+
+
+CONTACT_BODIES = (
+    "left_ankle_roll_link", "right_ankle_roll_link",
+    "left_knee_link", "right_knee_link",
+    "left_wrist_yaw_link", "right_wrist_yaw_link",
+    "left_elbow_link", "right_elbow_link", "pelvis",
+)
 
 
 def surface_distance(point, geom, model, data):
@@ -53,8 +60,7 @@ def label_arrays(arrays, robot, tolerance=0.015, min_duration=0.2, max_speed=0.3
     fps = float(metadata["fps"])
     addresses = [model.joint(name).qposadr[0] for name in robot.joint_names]
     flags = np.zeros((len(qpos), 9), dtype=bool)
-    points = np.zeros((len(qpos), 9, 3))
-    bodies = np.zeros_like(points)
+    bodies = np.zeros((len(qpos), 9, 3))
     witnesses_rejected = 0
     penetration_max = 0.0
     penetrating_frames = 0
@@ -74,7 +80,6 @@ def label_arrays(arrays, robot, tolerance=0.015, min_duration=0.2, max_speed=0.3
         penetration_max = max(penetration_max, frame_depth)
         penetrating_frames += frame_depth > 0.005
         bodies[t] = data.xpos[body_ids]
-        best = np.full(9, np.inf)
         for geom, owner in owners.items():
             for ground in terrain:
                 segment = np.zeros(6)
@@ -89,31 +94,15 @@ def label_arrays(arrays, robot, tolerance=0.015, min_duration=0.2, max_speed=0.3
                 if abs(np.linalg.norm(segment[:3] - point) - abs(distance)) > 1e-4:
                     witnesses_rejected += 1
                     continue
-                if abs(distance) < best[owner]:
-                    best[owner] = abs(distance)
-                    flags[t, owner] = True
-                    points[t, owner] = point
+                flags[t, owner] = True
     speed = np.linalg.norm(np.gradient(bodies, 1 / fps, axis=0), axis=-1)
     flags &= speed <= max_speed
-    targets = np.zeros_like(points)
-    valid = np.zeros_like(flags)
     min_frames = int(np.ceil(min_duration * fps))
     for body in range(9):
         edges = np.flatnonzero(np.diff(np.r_[False, flags[:, body], False]))
-        segments = []
         for start, stop in zip(edges[::2], edges[1::2]):
             if stop - start < min_frames:
                 flags[start:stop, body] = False
-            else:
-                segments.append((start, stop))
-        # Earliest active or upcoming segment, represented by its onset contact point.
-        for t in range(len(qpos)):
-            for start, stop in segments:
-                if stop > t and start - t <= round(1.5 * fps):
-                    targets[t, body] = points[start, body]
-                    valid[t, body] = True
-                    break
-    points[~flags] = 0
     # These old diagnostics were measured against the source scene, not this scene.
     arrays.pop("min_geometry_distance", None)
     metadata.pop("max_penetration_m", None)
@@ -131,10 +120,6 @@ def label_arrays(arrays, robot, tolerance=0.015, min_duration=0.2, max_speed=0.3
     )
     arrays.update(
         contact_flags=flags,
-        contact_positions=points,
-        contact_targets=targets,
-        target_valid=valid,
-        body_positions=bodies,
         metadata=np.array(json.dumps(metadata)),
     )
     return arrays, {

@@ -1,5 +1,13 @@
 {
   "robot": "g1",
+  "ground_supported_reset": true,
+  "reset_foot_clearance_cm": 3.0,
+  "reset_foot_bodies": ["left_ankle_roll_link", "right_ankle_roll_link"],
+  "self_collision_reset": {
+    "enabled": true,
+    "threshold_mm": 1.0,
+    "margin_frames": 50
+  },
   "simulator": "genesis",
   "genesis": {
     "enable_self_collision": false,
@@ -13,7 +21,7 @@
   "utd": 0.4,
   "horizon": 64,
   "goal_frames": 10,
-  "hist": 10,
+  "hist": 5,
   "wm_window": 8,
   "wm_batches": 5,
   "wm_batch": 2048,
@@ -43,7 +51,7 @@
   "lr_decay_len": 300,
   "lr_decay_by": 1400,
   "ref_contact_fix": true,
-  "pi_ref_skip": true,
+  "pi_ref_skip": false,
   "lr_decay_iters": 250000,
   "ckpt_every": 100,
   "ckpt_minutes": 0,
@@ -53,8 +61,12 @@
   "compile_world_model": true,
   "compile_actor": true,
   "allow_tf32": true,
-  "motion_dir": "data/lafan2/train",
-  "log_dir": "runs/main",
+  "motion_dir": [
+    "data/lafan1_g1",
+    "data/boneseed/smoke_walk/processed/train",
+    "data/boneseed/smoke_cartwheel/processed/train"
+  ],
+  "log_dir": "runs/universal_motion_interface",
   "seed": 0,
   "resume": null,
   "amp": "none",
@@ -69,14 +81,14 @@
       ".*": 0.01
     },
     "reset_pos": [
-      0.05,
-      0.05,
-      0.01
+      0.0,
+      0.0,
+      0.005
     ],
     "reset_rot": [
-      0.1,
-      0.1,
-      0.2
+      0.0,
+      0.0,
+      0.02
     ],
     "reset_lin_vel": [
       0.5,
@@ -88,7 +100,7 @@
       0.52,
       0.78
     ],
-    "reset_joint_pos": 0.1,
+    "reset_joint_pos": 0.02,
     "reset_joint_vel": 0.0,
     "mass_scale_range": [
       0.9,
@@ -144,7 +156,7 @@
     "solver": "newton",
     "iterations": 100,
     "ls_iterations": 50,
-    "tolerance": 1e-06,
+    "tolerance": 1E-06,
     "ccd_iterations": 35
   },
   "observation_noise": {
@@ -164,8 +176,10 @@
     "model_resets": true,
     "reset_interval": 2000,
     "reset_horizon": 32,
-    "rank_batch": 32768,
+    "rank_batch": 128,
     "hard_fraction": 0.05,
     "reset_tail": 50
-  }
+  },
+  "compile_actor_step": true,
+  "terrain_manifest": "data/php_parkour_ready/terrain_manifest.json"
 }

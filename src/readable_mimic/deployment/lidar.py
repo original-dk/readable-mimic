@@ -1,4 +1,4 @@
-"""NumPy head LiDAR for native playback, with the same geometric mapper as training.
+"""NumPy head LiDAR for standalone trajectory visualization.
 
 Only plane and axis-aligned box terrain is supported. Robot self-occlusion and
 LiDAR odometry estimation are not simulated. No Torch imports are needed.

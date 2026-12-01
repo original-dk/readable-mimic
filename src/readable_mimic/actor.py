@@ -66,7 +66,7 @@ def actor_kwargs(config: dict, robot) -> dict:
 
 def ref_action_skip(config: dict, robot):
     """Policy(ref_skip=...) argument of a run with the training arguments ``config`` (None without --pi_ref_skip)."""
-    if config.get("policy_command", "motion") == "contact" or not config.get("pi_ref_skip", False):
+    if not config.get("pi_ref_skip", False):
         return None
     from .motion import REF_JOINT_POS_COMMAND_OFFSET
 

@@ -116,37 +116,33 @@ class ModelRankedReset(nn.Module):
         self.motion = motion
         self.config = config
         end = motion.clip_end[motion.bin_clip] - config.reset_tail
-        counts = (torch.minimum(motion.bin_start + BIN_FRAMES - 1, end)
-                  - motion.bin_start + 1).clamp_min(0)
+        end = torch.minimum(motion.bin_start + BIN_FRAMES - 1, end)
         starts = motion.bin_start
+        selector = getattr(motion, "_start_selector", None)
+        legal_frames = None if selector is None else selector.frames
+        if legal_frames is None:
+            counts = (end - starts + 1).clamp_min(0)
+        else:
+            starts = torch.searchsorted(legal_frames, starts)
+            counts = (torch.searchsorted(legal_frames, end, right=True) - starts).clamp_min(0)
         valid = (counts > 0).nonzero().flatten()
         if not len(valid):
             raise ValueError("No legal model-ranked reset starts before the clip tail")
         self.register_buffer("valid_bins", valid, persistent=False)
         self.register_buffer("starts", starts, persistent=False)
         self.register_buffer("counts", counts, persistent=False)
+        self.register_buffer("legal_frames", legal_frames, persistent=False)
         self.register_buffer("hard", torch.zeros(len(valid), dtype=torch.bool, device=valid.device))
         self.register_buffer("past", torch.zeros_like(self.hard))
         self.register_buffer("last_rank", torch.tensor(-1, device=valid.device, dtype=torch.long))
 
     def ranking_frames(self):
-        return self.starts[self.valid_bins]
+        frames = self.starts[self.valid_bins]
+        return frames if self.legal_frames is None else self.legal_frames[frames]
 
     @torch.no_grad()
-    def sample(self, count, clips=None):
+    def sample(self, count):
         device = self.valid_bins.device
-        if clips is not None:
-            from .terrain import sample_clip_bins
-            bins, valid = sample_clip_bins(self.motion, clips, self.valid_bins)
-            if not valid.all():
-                raise ValueError("Assigned motion has no legal model-ranked reset bins")
-            choice = torch.rand(count, device=device)
-            for mask, use in ((self.hard, (choice >= .5) & (choice < .9)), (self.past, choice >= .9)):
-                pool = self.valid_bins[mask]
-                if len(pool):
-                    draw, available = sample_clip_bins(self.motion, clips, pool)
-                    bins = torch.where(use & available, draw, bins)
-            return self.starts[bins] + (torch.rand(count, device=device) * self.counts[bins]).long()
         uniform = torch.randint(len(self.valid_bins), (count,), device=device)
         hard = self.hard.nonzero().flatten()
         past = self.past.nonzero().flatten()
@@ -160,7 +156,8 @@ class ModelRankedReset(nn.Module):
             selected = torch.where(choice >= 0.9, past_draw, selected)
         bins = self.valid_bins[selected]
         offsets = (torch.rand(count, device=device) * self.counts[bins]).long()
-        return self.starts[bins] + offsets
+        frames = self.starts[bins] + offsets
+        return frames if self.legal_frames is None else self.legal_frames[frames]
 
     @torch.no_grad()
     def refresh(self, score, iteration):

@@ -1,5 +1,7 @@
 """Actor action -> physics step -> state / reward / replay transition."""
 
+from dataclasses import replace
+
 from .sim import (
     create_simulation,
     joint_pos_offset_limits,
@@ -44,12 +46,18 @@ class TrackingEnv:
         self.motion = motion
         self.task = task
         self.max_episode_steps = max_episode_steps
+        self.terrain_atlas = None
+        physics_robot = robot
+        if robot.terrain_scenes and backend == "genesis":
+            from .terrain import TerrainAtlas
+
+            self.terrain_atlas = TerrainAtlas(motion, robot.terrain_scenes)
+            physics_robot = replace(robot, terrain_boxes=self.terrain_atlas.boxes, terrain_scenes=())
+            self.terrain_origins = self.terrain_atlas.origins.new_zeros((num_envs, 3))
+            self.terrain_regions = self.terrain_atlas.clip_scenes.new_zeros((num_envs,))
         self.simulation = create_simulation(
-            robot, num_envs, device, simulation_settings, backend, genesis_settings
+            physics_robot, num_envs, device, simulation_settings, backend, genesis_settings
         )
-        self.scene_clip_ids = getattr(self.simulation, "scene_clip_ids", None)
-        if self.scene_clip_ids is not None and failure_reset_fraction:
-            raise ValueError("Fixed per-clip terrains require failure_reset_fraction=0; model-ranked resets are supported")
         self.default_joint_pos = torch.tensor(robot.default_joint_pos_list(), device=device)
         self.action_scale = torch.tensor(robot.action_scale_list(), device=device)
         self.joint_pos_offset_limits = joint_pos_offset_limits(robot, device)
@@ -66,12 +74,6 @@ class TrackingEnv:
             from .failure_reset import FailureReset
 
             self.failure_reset = FailureReset(motion, num_envs, failure_reset_fraction, max_episode_steps)
-        self.perception = None
-        self.terrain_map = self.terrain_pose = None
-        self.terrain_bias = torch.zeros(num_envs, 1, device=device) if getattr(motion, "contact_conditioned", False) else None
-        if getattr(motion, "terrain_source", None) == "lidar":
-            from .lidar import LidarPerception
-            self.perception = LidarPerception(robot, motion.kinematics, num_envs, device, motion.lidar_settings)
         self.reset(torch.arange(num_envs, device=device))
         self.observation_noise_limits = transforms.compute_observation_noise_limits(
             robot.observation_noise, robot.num_joints
@@ -94,16 +96,18 @@ class TrackingEnv:
         return reward, termination
 
     def state(self):
-        return self.simulation.state()
+        state = self.simulation.state()
+        if self.terrain_atlas is not None:
+            state = (state[0] - self.terrain_origins, *state[1:])
+        return state
 
-    def sample_motion_frames(self, num_samples, clips=None):
+    def sample_motion_frames(self, num_samples):
         if self.reset_sampler is not None:
-            return self.reset_sampler.sample(num_samples) if clips is None else self.reset_sampler.sample(num_samples, clips=clips)
-        if clips is None:
-            bin_indices = torch.randint(self.motion.num_bins, (num_samples,), device=self.device)
-        else:
-            from .terrain import sample_clip_bins
-            bin_indices, _ = sample_clip_bins(self.motion, clips)
+            return self.reset_sampler.sample(num_samples)
+        selector = getattr(self.motion, "_start_selector", None)
+        if selector is not None:
+            return selector.sample(num_samples)
+        bin_indices = torch.randint(self.motion.num_bins, (num_samples,), device=self.device)
         clip_end = self.motion.clip_end[self.motion.bin_clip[bin_indices]]
         # A start still needs a following reference frame, even in a terminal-only bin.
         start_frames = torch.minimum(self.motion.bin_start[bin_indices], clip_end - 1)
@@ -115,19 +119,15 @@ class TrackingEnv:
     def reset(self, env_indices, motion_frames=None):
         num_resets = len(env_indices)
         reset_config = self.robot_description.domain_randomization
-        if motion_frames is None:
-            clips = None if self.scene_clip_ids is None else self.scene_clip_ids[env_indices]
-            motion_frames = self.sample_motion_frames(num_resets, clips)
+        explicit_start = motion_frames is not None
+        if not explicit_start:
+            motion_frames = self.sample_motion_frames(num_resets)
             if self.failure_reset is not None:
                 motion_frames = self.failure_reset.choose(env_indices, motion_frames)
         elif self.failure_reset is not None:
             self.failure_reset.target_bin[env_indices] = -1
-        if not self.evaluation:
+        if not self.evaluation and (explicit_start or self.failure_reset is not None):
             motion_frames = self.motion.select_start_frames(motion_frames)
-        if self.scene_clip_ids is not None:
-            actual = torch.searchsorted(self.motion.clip_end, motion_frames.contiguous())
-            if not torch.equal(actual, self.scene_clip_ids[env_indices]):
-                raise ValueError("Reset motion does not match this environment's fixed terrain")
         base_pos_w, base_rot_mat_w, base_lin_vel_w, base_ang_vel_w, joint_pos, joint_vel = (
             values.clone() for values in self.motion.ref_state(motion_frames)
         )
@@ -151,8 +151,16 @@ class TrackingEnv:
         joint_pos = joint_pos.clamp(
             self.task.kinematics.joint_pos_lower_limit, self.task.kinematics.joint_pos_upper_limit
         )
+        physics_pos = base_pos_w
+        if self.terrain_atlas is not None:
+            clips = torch.searchsorted(self.motion.clip_end, motion_frames.contiguous())
+            regions = self.terrain_atlas.clip_scenes[clips]
+            self.terrain_regions[env_indices] = regions
+            origins = self.terrain_atlas.origins[regions]
+            self.terrain_origins[env_indices] = origins
+            physics_pos = base_pos_w + origins
         self.simulation.reset(
-            env_indices, (base_pos_w, base_rot_mat_w, base_lin_vel_w, base_ang_vel_w, joint_pos, joint_vel)
+            env_indices, (physics_pos, base_rot_mat_w, base_lin_vel_w, base_ang_vel_w, joint_pos, joint_vel)
         )
         self.init_root[env_indices] = torch.cat((base_pos_w, mat_to_quat(base_rot_mat_w)), -1)
         self.init_f[env_indices] = motion_frames
@@ -161,15 +169,6 @@ class TrackingEnv:
         self.previous_target[env_indices] = joint_pos
         self.last_action[env_indices] = 0
         self.episode_return[env_indices] = 0
-        if self.terrain_bias is not None:
-            amplitude = 0. if self.evaluation else self.motion.height_scan_noise["episode_bias"]
-            self.terrain_bias[env_indices] = torch.empty(len(env_indices), 1, device=self.device).uniform_(-amplitude, amplitude)
-        if self.perception is not None:
-            maps, poses = self.perception.update(self.state(), reset_ids=env_indices, snapshot_ids=env_indices)
-            if self.terrain_map is None:
-                self.terrain_map, self.terrain_pose = maps, poses
-            else:
-                self.terrain_map[env_indices], self.terrain_pose[env_indices] = maps, poses
         if not self.evaluation:
             randomize_joint_pos_offsets(self.xi, env_indices, self.joint_pos_offset_limits)
             if self.robot_description.has_action_delay:
@@ -204,8 +203,6 @@ class TrackingEnv:
         joint_pos_offset = self.xi[:, 1 : 1 + self.num_joints]
         target_joint_pos = self.default_joint_pos + joint_pos_offset + self.action_scale * action
         previous_target = self.previous_target.clone()
-        terrain_map = self.terrain_map.clone() if self.terrain_map is not None else None
-        terrain_pose = self.terrain_pose.clone() if self.terrain_pose is not None else None
         if self.robot_description.has_action_delay:
             self.simulation.step(target_joint_pos, previous_target, self.xi[:, -1].long())
         else:
@@ -213,13 +210,15 @@ class TrackingEnv:
         self.previous_target = target_joint_pos.clone()
         next_state = self.state()
         self.timer.record("collect_physics")
-        if self.perception is not None:
-            self.terrain_map, self.terrain_pose = self.perception.update(next_state)
-            self.timer.record("collect_lidar")
         next_motion_frame_index = motion_frame_index + 1
         reward, termination = self.reward_and_termination(
             next_state, next_motion_frame_index, action, last_action, self.init_root, self.init_f,
         )
+        if self.terrain_atlas is not None:
+            xy = next_state[0][:, :2]
+            outside = ((xy < self.terrain_atlas.low[self.terrain_regions])
+                       | (xy > self.terrain_atlas.high[self.terrain_regions])).any(-1)
+            termination = termination | outside
         clip_end_frame = self.motion.end_frame(motion_frame_index)
         timeout = (next_motion_frame_index >= clip_end_frame) | (episode_step + 1 >= self.max_episode_steps)
         done = termination | timeout
@@ -240,10 +239,6 @@ class TrackingEnv:
             done=done,
             transition_cut=done,
         )
-        if self.terrain_bias is not None:
-            transition["terrain_bias"] = self.terrain_bias.clone()
-        if terrain_map is not None:
-            transition.update(terrain_map=terrain_map, terrain_pose=terrain_pose)
         if self.failure_reset is not None:
             self.failure_reset.observe(next_motion_frame_index, termination, done)
         self.motion_frame_index = next_motion_frame_index

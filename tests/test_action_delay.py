@@ -130,7 +130,10 @@ def test_delay_conditioned_world_model_critic_and_gradient_update(delayed_traine
     state = transforms.unflatten_state(windows["state"][:, 0])
     xi = transforms.compute_normalized_xi(windows["xi"][:, 0], trainer.xi_center, trainer.xi_scale)
     target = windows["previous_target"][:, 0]
-    inputs = trainer.world_model.inputs(state, windows["action"][:, 0], windows["last_action"][:, 0], xi, target)
+    terrain = trainer.motion.terrain_bank.for_frames(windows["motion_frame_index"][:, 0])
+    inputs = trainer.world_model.inputs(
+        state, windows["action"][:, 0], windows["last_action"][:, 0], xi, target, terrain_boxes=terrain
+    )
     joint_slice = slice(-trainer.xi_dim - 2, -trainer.xi_dim)
     torch.testing.assert_close(inputs[:, joint_slice], target - state[4])
     for _ in range(2):
@@ -165,9 +168,13 @@ def test_fixed_delay_evaluation_context(delayed_trainer, tmp_path):
 def test_compiled_delayed_world_model_and_critic_inputs(delayed_trainer):
     trainer = delayed_trainer
     windows = trainer.buffer.sample_windows(4)
+    terrain = trainer.motion.terrain_bank.for_frames(windows["motion_frame_index"])
     args = (windows["state"], windows["action"], windows["last_action"], windows["xi"], windows["previous_target"])
     compiled = torch.compile(trainer.updates.world_model_rollout, backend="aot_eager", fullgraph=True, dynamic=False)
-    for value, target in zip(compiled(*args), trainer.updates.world_model_rollout(*args)):
+    for value, target in zip(
+        compiled(*args, terrain_boxes=terrain),
+        trainer.updates.world_model_rollout(*args, terrain_boxes=terrain),
+    ):
         torch.testing.assert_close(value, target)
     state = transforms.unflatten_state(windows["state"][:, 0])
     frames = torch.tensor([10, 11, 12, 13])

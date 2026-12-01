@@ -19,15 +19,12 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
     path = Path(path).resolve()
     values = json.loads(path.read_text(encoding="utf-8"))
     values.setdefault("grad_optimization", {})
-    values.setdefault("scene_path", None)
     values.setdefault("terrain_manifest", None)
+    values.setdefault("ground_supported_reset", False)
+    values.setdefault("reset_foot_clearance_cm", 3.0)
+    values.setdefault("reset_foot_bodies", ["left_ankle_roll_link", "right_ankle_roll_link"])
     values["self_collision_reset"] = {"enabled": False, "threshold_mm": 1.0, "margin_frames": 50,
                                       **values.get("self_collision_reset", {})}
-    values.setdefault("policy_command", "motion")
-    values.setdefault("lidar", {})
-    values.setdefault("terrain_source", "geometry" if values["policy_command"] == "contact" else "none")
-    values.setdefault("height_scan_noise", {"uniform": .1, "episode_bias": .05})
-    values.setdefault("contact_goal_lookahead_s", 1.0)
     values.setdefault("resume", None)
     values.setdefault("failure_reset_fraction", values.get("fail_reset", 0.0))
     values.setdefault("profile_speed", False)
@@ -56,7 +53,7 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
         values["motion_dir"] = str((path.parent / motion_directories).resolve())
     else:
         raise ValueError("motion_dir must be a directory string or a nonempty list of directories")
-    for key in ("log_dir", "resume", "scene_path", "terrain_manifest"):
+    for key in ("log_dir", "resume", "terrain_manifest"):
         if values[key] is not None:
             values[key] = str((path.parent / values[key]).resolve())
     if restore_training_config and values["resume"] is not None:
@@ -64,17 +61,15 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
 
         checkpoint = torch.load(values["resume"], map_location="cpu", weights_only=False)
         saved_config = checkpoint["config"]
-        if values["policy_command"] != saved_config.get("policy_command", "motion"):
-            raise ValueError("Cannot resume a different policy_command input format; start a new training run")
         runtime_fields = (
             "device",
             "num_threads",
             "motion_dir",
             "terrain_manifest",
+            "ground_supported_reset",
+            "reset_foot_clearance_cm",
+            "reset_foot_bodies",
             "self_collision_reset",
-            "scene_path",
-            "terrain_source",
-            "height_scan_noise",
             "failure_reset_fraction",
             "log_dir",
             "resume",
@@ -95,29 +90,8 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
         values = {**values, **saved_config, **runtime_config}
         # Older checkpoints resume their original update rule.
         values["grad_optimization"] = saved_config.get("grad_optimization", {})
-    if values["policy_command"] not in ("motion", "contact"):
-        raise ValueError("policy_command must be motion or contact")
-    if values["policy_command"] == "contact":
-        from .lidar import LidarConfig
-        LidarConfig(**values["lidar"])
-        if values["terrain_source"] not in ("geometry", "lidar"):
-            raise ValueError("Contact policies require terrain_source=geometry or lidar")
-    if values["terrain_manifest"] and (values["policy_command"] != "contact" or values["terrain_source"] != "geometry" or values["simulator"] != "genesis"):
-        raise ValueError("Multi-terrain manifests currently require contact policies, geometry scans and Genesis")
-    if values["policy_command"] == "contact":
-        noise = values["height_scan_noise"]
-        import math
-        required = {"uniform", "episode_bias"}
-        if not required <= set(noise) or set(noise) - required - {"unknown_fraction", "unknown_probability"} or any(not math.isfinite(noise[k]) or noise[k] < 0 for k in required):
-            raise ValueError("height_scan_noise requires nonnegative finite uniform and episode_bias")
-        bounds = noise.get("unknown_fraction", (0., 0.))
-        if len(bounds) != 2 or not all(math.isfinite(x) for x in bounds) or not 0 <= bounds[0] <= bounds[1] < 1:
-            raise ValueError("height_scan_noise.unknown_fraction must be [min,max] within [0,1)")
-        probability = noise.get("unknown_probability", 1.)
-        if not math.isfinite(probability) or not 0 <= probability <= 1:
-            raise ValueError("height_scan_noise.unknown_probability must be within [0,1]")
-    if not .5 <= values["contact_goal_lookahead_s"] <= 1.5:
-        raise ValueError("contact_goal_lookahead_s must be in [0.5, 1.5]")
+    if values["terrain_manifest"] and values["simulator"] != "genesis":
+        raise ValueError("Terrain manifests require Genesis")
     config = SimpleNamespace(**values)
     from .grad_optimization import GradientOptimizationConfig
     gradient_config = GradientOptimizationConfig(**config.grad_optimization)

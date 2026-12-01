@@ -4,6 +4,7 @@ import torch
 import torch.nn as nn
 from .rotations import mm3, mv3, so3_exp, yaw_mat
 from .common import mlp, RunningNorm
+from .terrain import height_scan
 
 
 class WorldModel(nn.Module):
@@ -11,8 +12,7 @@ class WorldModel(nn.Module):
 
     With ``use_last_action`` the model receives the preceding issued position target,
     relative to the current joints. This includes the reset target before the first action.
-    With ``terrain_batched``, terrain_map carries the sample's raw box geometry
-    (B,K,10), reconstructed from its replay frame; other modes retain their existing inputs.
+    The height scan uses each sample's box geometry reconstructed from its reference frame.
     """
 
     def __init__(
@@ -23,16 +23,8 @@ class WorldModel(nn.Module):
         hidden_dims=(2048, 2048, 2048),
         structured: bool = False,
         control_time_step: float = 0.02,
-        scene_conditioned: bool = False,
-        terrain_boxes=(),
-        lidar_conditioned=False,
-        terrain_batched=False,
     ):
         super().__init__()
-        self.scene_conditioned = scene_conditioned
-        self.terrain_boxes = terrain_boxes
-        self.lidar_conditioned = lidar_conditioned
-        self.terrain_batched = terrain_batched
         self.num_joints = num_joints
         self.use_last_action = use_last_action
         self.structured, self.control_time_step = (structured, control_time_step)
@@ -40,7 +32,7 @@ class WorldModel(nn.Module):
             transforms.compute_invariant_feature_dim(num_joints)
             + num_joints * (2 if use_last_action else 1)
             + xi_dim
-            + (187 if scene_conditioned else 0)
+            + 17 * 11
         )
         self.output_dim = 3 + 3 + 3 + 3 + num_joints + num_joints
         self.network = mlp(
@@ -52,20 +44,8 @@ class WorldModel(nn.Module):
         self.output_normalizer = RunningNorm(self.output_dim, epsilon=0.0001)
         self.increment_normalizer = RunningNorm(self.output_dim, epsilon=0.0001)
 
-    def inputs(self, state, action, last_action, normalized_xi, previous_target=None, terrain_map=None, terrain_pose=None):
-        features = transforms.compute_invariant_features(state)
-        if self.scene_conditioned:
-            from .terrain import height_scan
-            if self.lidar_conditioned:
-                from .lidar import query_snapshot
-                scan = query_snapshot(state, terrain_map, terrain_pose)[0]
-            elif self.terrain_batched:
-                if terrain_map is None:
-                    raise ValueError("Multi-terrain world model requires the sample's box geometry")
-                scan = height_scan(state, terrain_map)
-            else:
-                scan = height_scan(state, self.terrain_boxes)
-            features = torch.cat((features, scan), -1)
+    def inputs(self, state, action, last_action, normalized_xi, previous_target=None, *, terrain_boxes):
+        features = torch.cat((transforms.compute_invariant_features(state), height_scan(state, terrain_boxes)), -1)
         if self.use_last_action:
             if previous_target is None:
                 raise ValueError("Delayed world model requires previous_target")
@@ -161,8 +141,8 @@ class WorldModel(nn.Module):
             -1,
         )
 
-    def step(self, state, action, last_action, normalized_xi, previous_target=None, terrain_map=None, terrain_pose=None):
-        model_input = self.inputs(state, action, last_action, normalized_xi, previous_target, terrain_map, terrain_pose)
+    def step(self, state, action, last_action, normalized_xi, previous_target=None, *, terrain_boxes):
+        model_input = self.inputs(state, action, last_action, normalized_xi, previous_target, terrain_boxes=terrain_boxes)
         normalized_output = self.network(self.input_normalizer(model_input))
         state_increments = normalized_output * self.output_normalizer.std() + self.output_normalizer.mean
         return self.integrate(state, state_increments)

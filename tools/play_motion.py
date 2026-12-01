@@ -201,9 +201,9 @@ def main():
     if args.motion is None:
         if args.php:
             import json
-            config = ROOT / "config.php_parkour.json"
-            directory = json.loads(config.read_text(encoding="utf-8"))["motion_dir"] if config.exists() else "data/php_parkour_ready/motions"
-            args.motion = ROOT / directory / "low-step__forward_walk0.5s_step0.5s_motion.npz"
+            config = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+            directory = (ROOT / config["terrain_manifest"]).parent / "motions"
+            args.motion = directory / "low-step__forward_walk0.5s_step0.5s_motion.npz"
         else:
             args.motion = ROOT / "data/amass/candidates/CMU__106__106_27_stageii.csv"
     try:

@@ -2,7 +2,6 @@
 
 import json
 import os
-import xml.etree.ElementTree as ET
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -48,11 +47,15 @@ def load_npz_motion(path, joint_names=None):
     return qpos[:, :3], qpos[:, 3:7], qpos[:, 7:], float(metadata["fps"])
 
 
+def load_terrain_library_clip(path, *, csv_loader, joint_names):
+    if Path(path).suffix == ".csv":
+        return csv_loader(path)
+    return load_npz_motion(path, joint_names)
+
+
 def configure_scene(robot, config):
     manifest = getattr(config, "terrain_manifest", None)
     if manifest:
-        if getattr(config, "scene_path", None):
-            raise ValueError("Choose terrain_manifest or scene_path, not both")
         entries = json.loads(Path(manifest).read_text(encoding="utf-8"))["motions"]
         names = tuple(entry["file"] for entry in entries)
         if len(names) != len(set(names)) or names != tuple(sorted(names)):
@@ -60,36 +63,34 @@ def configure_scene(robot, config):
         scenes = tuple(tuple(tuple(box) for box in entry["boxes"]) for entry in entries)
         if not scenes:
             raise ValueError("Empty terrain manifest")
-        return replace(
-            robot,
-            terrain_scenes=scenes,
-            terrain_motion_names=names,
-            motion_glob="*.npz",
-            load_motion=partial(load_npz_motion, joint_names=robot.joint_names),
-        )
-    scene = getattr(config, "scene_path", None)
-    if scene is None:
-        return robot
-    world = ET.parse(scene).getroot().find("worldbody")
-    boxes = []
-    for geom in world.findall("geom"):
-        if geom.get("type") != "box":
-            continue
-        if geom.get("quat") or geom.get("euler"):
-            raise ValueError("Fixed scene boxes must be axis-aligned")
-        pos = tuple(float(x) for x in geom.get("pos", "0 0 0").split())
-        size = tuple(float(x) for x in geom.get("size", "").split())
-        if len(pos) != 3 or len(size) != 3 or min(size) <= 0:
-            raise ValueError("Invalid scene box")
-        boxes.append(pos + size)
-    if not boxes:
-        raise ValueError("scene_path must contain worldbody box terrain")
-    return replace(
-        robot,
-        terrain_boxes=tuple(boxes),
-        motion_glob="*.npz",
-        load_motion=partial(load_npz_motion, joint_names=robot.joint_names),
-    )
+        return replace(robot, terrain_scenes=scenes, terrain_motion_names=names)
+    return robot
+
+
+def terrain_motion_source(motion_dir, robot, manifest):
+    """Pair manifest NPZ clips with maps before joining the ordinary motion library."""
+    from .motion import ReferenceMotion
+
+    directory = Path(manifest).parent / "motions"
+    terrain_files = []
+    for name in robot.terrain_motion_names:
+        if Path(name).name != name or Path(name).suffix != ".npz":
+            raise ValueError(f"Invalid motion filename in terrain manifest: {name}")
+        path = str((directory / name).resolve())
+        if os.name == "nt" and not path.startswith("\\\\?\\"):
+            path = "\\\\?\\" + path
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"Missing motion archive from terrain manifest: {path}")
+        terrain_files.append(path)
+    flat_files = ReferenceMotion.find_files(motion_dir, robot) if motion_dir else []
+    files = terrain_files + flat_files
+    names = tuple(Path(path).name for path in files)
+    if len({Path(name).stem for name in names}) != len(names):
+        raise ValueError("Terrain and flat motion names must be unique")
+    robot = replace(robot, terrain_motion_names=names,
+                    terrain_scenes=robot.terrain_scenes + ((),) * len(flat_files))
+    loader = partial(load_terrain_library_clip, csv_loader=robot.load_motion, joint_names=robot.joint_names)
+    return files, loader, robot
 
 
 def add_boxes(spec, boxes):
@@ -181,38 +182,95 @@ class TerrainBank:
 
     def __init__(self, motion, scenes):
         self.clip_end = motion.clip_end
+        scenes, clip_scenes = group_terrain_scenes(scenes)
+        self.clip_scene_ids = torch.tensor(clip_scenes, device=motion.device, dtype=torch.long)
         width = max(1, max(map(len, scenes)))
         self.boxes = torch.zeros(len(scenes), width, 10, device=motion.device)
         for i, scene in enumerate(scenes):
             if scene:
-                self.boxes[i, : len(scene)] = torch.tensor(scene, device=motion.device)
+                boxes = torch.tensor(scene, device=motion.device)
+                if boxes.shape[-1] == 6:
+                    self.boxes[i, : len(scene), :3] = boxes[:, :3]
+                    self.boxes[i, : len(scene), 3] = 1
+                    self.boxes[i, : len(scene), 7:] = boxes[:, 3:] * 2
+                else:
+                    self.boxes[i, : len(scene)] = boxes
 
     def for_frames(self, frames):
-        return self.boxes[torch.searchsorted(self.clip_end, frames.contiguous())]
+        clips = torch.searchsorted(self.clip_end, frames.contiguous())
+        return self.boxes[self.clip_scene_ids[clips]]
 
 
-def sample_clip_bins(motion, clips, bins=None):
-    """Draw uniform bins within each assigned clip without an env-by-bin weight matrix."""
-    bins = torch.arange(motion.num_bins, device=clips.device) if bins is None else bins
-    owners = motion.bin_clip[bins]
-    first = torch.searchsorted(owners, clips.contiguous())
-    stop = torch.searchsorted(owners, clips.contiguous(), right=True)
-    valid = stop > first
-    positions = first + (torch.rand_like(clips, dtype=torch.float32) * (stop - first).clamp_min(1)).long()
-    return bins[positions.clamp_max(len(bins) - 1)], valid
+def group_terrain_scenes(scenes):
+    """Map each clip to its physical geometry, sharing one scene for empty maps."""
+    unique = {}
+    clip_scenes = []
+    for boxes in scenes:
+        clip_scenes.append(unique.setdefault(tuple(map(tuple, boxes)), len(unique)))
+    return tuple(unique), clip_scenes
 
 
-def attach_contact_labels(motion):
-    labels = []
+class TerrainAtlas:
+    """Pack static maps into a shared scene while keeping reference states map-local."""
+
+    def __init__(self, motion, scenes):
+        if len(scenes) != len(motion.clip_len):
+            raise ValueError("Terrain atlas requires one map entry per motion clip")
+        scenes, clip_scenes = group_terrain_scenes(scenes)
+        self.clip_scenes = torch.tensor(clip_scenes, device=motion.device, dtype=torch.long)
+        xy = motion.base_pos_w[:, :2].contiguous()
+        low = np.full((len(scenes), 2), np.inf)
+        high = np.full_like(low, -np.inf)
+        np.minimum.at(low, clip_scenes, torch.segment_reduce(xy, "min", lengths=motion.clip_len).cpu().numpy())
+        np.maximum.at(high, clip_scenes, torch.segment_reduce(xy, "max", lengths=motion.clip_len).cpu().numpy())
+        for i, scene in enumerate(scenes):
+            if scene:
+                boxes = np.asarray(scene)
+                radius = np.linalg.norm(boxes[:, 7:], axis=1, keepdims=True) / 2
+                low[i] = np.minimum(low[i], (boxes[:, :2] - radius).min(axis=0))
+                high[i] = np.maximum(high[i], (boxes[:, :2] + radius).max(axis=0))
+
+        # Leave space for tracking errors and stop episodes before the neighboring tile.
+        sizes = high - low + 16.0
+        row_width = max(sizes[:, 0].max(), np.sqrt(np.prod(sizes, axis=1).sum()))
+        origins = np.zeros((len(scenes), 3))
+        packed_boxes = []
+        x = y = row_height = 0.0
+        for i in sorted(range(len(scenes)), key=lambda idx: -sizes[idx, 1]):
+            width, height = sizes[i]
+            if x and x + width > row_width:
+                x, y, row_height = 0.0, y + row_height, 0.0
+            if len(scenes) > 1:
+                origins[i, :2] = (x, y) - low[i] + 8.0
+            dx, dy = map(float, origins[i, :2])
+            packed_boxes.extend((bx + dx, by + dy, *rest) for bx, by, *rest in scenes[i])
+            x += width
+            row_height = max(row_height, height)
+        self.boxes = tuple(packed_boxes)
+        self.origins = xy.new_tensor(origins)
+        self.low = xy.new_tensor(low - 6.0)
+        self.high = xy.new_tensor(high + 6.0)
+
+
+def attach_contact_labels(motion, feet):
+    labels = getattr(motion, "ref_foot_contact", None)
     for path, (start, end) in zip(motion.files, motion._clip_bounds):
+        if Path(path).suffix == ".csv":
+            continue
+        if labels is None:
+            indexes = torch.arange(motion.num_frames, device=motion.device)
+            from .task import CONTACT_Z
+            labels = torch.cat([motion.ref_body_state(batch)[0][..., feet, 2] < CONTACT_Z
+                                for batch in indexes.split(65536)])
         with np.load(path, allow_pickle=False) as archive:
             metadata = json.loads(str(archive["metadata"]))
             names = metadata["body_names"]
             feet = [names.index("left_foot"), names.index("right_foot")]
             flags = archive["contact_flags"][:, feet]
             indices = np.rint(np.arange(end - start + 1) * 0.02 * metadata["fps"]).astype(int)
-            labels.append(flags[np.minimum(indices, len(flags) - 1)])
-    motion.ref_foot_contact = torch.as_tensor(np.concatenate(labels), device=motion.device)
+            labels[start : end + 1] = torch.as_tensor(flags[np.minimum(indices, len(flags) - 1)], device=motion.device)
+    if labels is not None:
+        motion.ref_foot_contact = labels
 
 
 def terrain_entity_config(boxes):

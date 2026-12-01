@@ -109,11 +109,11 @@ class TrainingUpdates:
                 options={"triton.cudagraphs": False},
             )
 
-    def critic_features(self, state, motion_frame_index, normalized_xi, command, init_root, init_f, previous_target=None, last_action=None, terrain_map=None, terrain_pose=None):
+    def critic_features(self, state, motion_frame_index, normalized_xi, command, init_root, init_f, previous_target=None):
         if self.robot.has_action_delay and previous_target is None:
             raise ValueError("Delayed critic requires previous_target")
         return transforms.compute_critic_input(
-            state, motion_frame_index, normalized_xi, command, self.task, init_root, init_f, previous_target, last_action, terrain_map, terrain_pose,
+            state, motion_frame_index, normalized_xi, command, self.task, init_root, init_f, previous_target,
         )
 
     def policy_gradient_loss(self, history, command, action_gradient):
@@ -128,11 +128,11 @@ class TrainingUpdates:
         quantiles = None
         if self.grad_config.start_draw:
             state = transforms.unflatten_state(start["state"])
-            command = transforms.compute_command(start["motion_frame_index"], self.command_frame_offsets, self.motion, state, start.get("terrain_map"), start.get("terrain_pose"))
+            command = transforms.compute_command(start["motion_frame_index"], self.command_frame_offsets, self.motion)
             normalized_xi = transforms.compute_normalized_xi(start["xi"], self.xi_center, self.xi_scale)
             values = self.critic(self.critic_features(
                 state, start["motion_frame_index"], normalized_xi, command, start["init_root"], start["init_f"],
-                start.get("previous_target"), start["last_action"], start.get("terrain_map"), start.get("terrain_pose"),
+                start.get("previous_target"),
             ))
             selected, importance, quantiles = self.start_sampler.draw(values, batch_size)
             start = {key: value[selected] for key, value in start.items()}
@@ -153,19 +153,14 @@ class TrainingUpdates:
             state, action, xi, frames, self.motion, self.default_joint_pos,
         )
         history = transforms.compute_observation_history(observation, self.history_length)
-        terrain_map = terrain_pose = None
-        if getattr(self.motion, "terrain_source", None) == "lidar":
-            from .lidar import LidarPerception
-            perception = LidarPerception(self.robot, self.motion.kinematics, len(frames), self.device, self.motion.lidar_settings)
-            terrain_map, terrain_pose = perception.update(state, torch.arange(len(frames), device=self.device))
-        command = transforms.compute_command(frames, self.command_frame_offsets, self.motion, state, terrain_map, terrain_pose)
+        command = transforms.compute_command(frames, self.command_frame_offsets, self.motion)
         total = torch.zeros(len(frames), device=self.device)
         survival = torch.ones_like(total)
         for step in range(horizon):
             previous_action = action
             state, action, history, frames, command = self.imagine_step(
                 state, history, action, frames, xi, normalized_xi, command, noisy=False,
-                previous_target=previous_target, terrain_map=terrain_map, terrain_pose=terrain_pose,
+                previous_target=previous_target,
             )
             if self.robot.has_action_delay:
                 previous_target = self.default_joint_pos + xi[:, 1:1 + self.robot.num_joints] + self.action_scale * action
@@ -174,10 +169,10 @@ class TrainingUpdates:
             termination = self.task.soft_termination(state, frames)
             total += self.config.gamma**step * survival * reward
             survival *= 1 - termination
-        bootstrap = self.critic(self.critic_features(state, frames, normalized_xi, command, init_root, init_f, previous_target, action, terrain_map, terrain_pose))
+        bootstrap = self.critic(self.critic_features(state, frames, normalized_xi, command, init_root, init_f, previous_target))
         return total + self.config.gamma**horizon * survival * bootstrap
 
-    def world_model_rollout(self, start, action, last_action, xi, previous_targets=None, terrain_maps=None, terrain_poses=None):
+    def world_model_rollout(self, start, action, last_action, xi, previous_targets=None, *, terrain_boxes):
         state = transforms.unflatten_state(start[:, 0])
         normalized_xi = transforms.compute_normalized_xi(xi, self.xi_center, self.xi_scale)
         predicted_states = []
@@ -188,8 +183,7 @@ class TrainingUpdates:
                 last_action[:, step_index],
                 normalized_xi[:, step_index],
                 None if previous_targets is None else previous_targets[:, step_index],
-                None if terrain_maps is None else terrain_maps[:, 0],
-                None if terrain_poses is None else terrain_poses[:, 0],
+                terrain_boxes=terrain_boxes[:, 0],
             )
             predicted_states.append(state)
         return tuple(
@@ -220,15 +214,12 @@ class TrainingUpdates:
         action_perturbation=None,
         noisy=True,
         previous_target=None,
-        terrain_map=None,
-        terrain_pose=None,
-        height_bias=None,
     ):
         action = self.actor(observation_history, command)
         if action_perturbation is not None:
             action = action + action_perturbation
-        geometry = self.motion.terrain_bank.for_frames(motion_frame_index) if hasattr(self.motion, "terrain_bank") else terrain_map
-        next_state = self.world_model.step(state, action, last_action, normalized_xi, previous_target, geometry, terrain_pose)
+        geometry = self.motion.terrain_bank.for_frames(motion_frame_index)
+        next_state = self.world_model.step(state, action, last_action, normalized_xi, previous_target, terrain_boxes=geometry)
         next_motion_frame_index = motion_frame_index + 1
         next_observation = transforms.compute_observation(
             next_state, action, xi, next_motion_frame_index, self.motion, self.default_joint_pos,
@@ -241,7 +232,7 @@ class TrainingUpdates:
             action,
             observation_history,
             next_motion_frame_index,
-            transforms.compute_command(next_motion_frame_index, self.command_frame_offsets, self.motion, next_state, terrain_map, terrain_pose, noisy=noisy, height_bias=height_bias),
+            transforms.compute_command(next_motion_frame_index, self.command_frame_offsets, self.motion),
         )
 
     def reward_and_termination(self, state, motion_frame_index, action, last_action, init_root, init_f):
@@ -283,30 +274,21 @@ class TrainingUpdates:
             out[field_name] = torch.cat(
                 (mirror_function(windows[field_name][:num_samples]), windows[field_name][num_samples:])
             )
-        if "terrain_map" in windows:
-            maps = windows["terrain_map"][:num_samples]
-            if hasattr(self.motion, "terrain_bank"):
-                from .terrain import mirror_boxes
-                out["terrain_map"] = torch.cat((mirror_boxes(maps), windows["terrain_map"][num_samples:]))
-                return out
-            mirrored = maps.reshape(*maps.shape[:-1], 17, 11).flip(-1).reshape_as(maps)
-            out["terrain_map"] = torch.cat((mirrored, windows["terrain_map"][num_samples:]))
-            poses = windows["terrain_pose"][:num_samples].clone()
-            poses[..., 1] *= -1
-            poses[..., 4] *= -1
-            out["terrain_pose"] = torch.cat((poses, windows["terrain_pose"][num_samples:]))
+        if "terrain_boxes" in windows:
+            boxes = windows["terrain_boxes"]
+            from .terrain import mirror_boxes
+            out["terrain_boxes"] = torch.cat((mirror_boxes(boxes[:num_samples]), boxes[num_samples:]))
         return out
 
     def update_world_model(self):
         windows = self.buffer.sample_windows(self.config.wm_batch)
-        if hasattr(self.motion, "terrain_bank"):
-            windows["terrain_map"] = self.motion.terrain_bank.for_frames(windows["motion_frame_index"])
+        windows["terrain_boxes"] = self.motion.terrain_bank.for_frames(windows["motion_frame_index"])
         if self.mirror is not None:
             windows = self.mirror_windows(windows, int(self.config.wm_batch * self.config.wm_mirror))
         self.timer.record("world_model_prepare")
         predicted_state = self.world_model_rollout(
             windows["state"], windows["action"], windows["last_action"], windows["xi"],
-            windows.get("previous_target"), windows.get("terrain_map"), windows.get("terrain_pose"),
+            windows.get("previous_target"), terrain_boxes=windows["terrain_boxes"],
         )
         loss, last_step_state_error = self.world_model_loss(
             predicted_state, windows["next_state"], windows["mask"]
@@ -366,7 +348,6 @@ class TrainingUpdates:
             start["last_action"],
         )
         previous_target = start.get("previous_target")
-        terrain_map, terrain_pose = start.get("terrain_map"), start.get("terrain_pose")
         normalized_xi = transforms.compute_normalized_xi(xi, self.xi_center, self.xi_scale)
         with torch.no_grad():
             observation_history = transforms.compute_replay_observation_history(
@@ -380,7 +361,7 @@ class TrainingUpdates:
         action_perturbations, policy_histories, policy_commands = [], [], []
         batch_size = self.config.pi_batch
         initial_command = transforms.compute_command(
-            motion_frame_index, self.command_frame_offsets, self.motion, state, terrain_map, terrain_pose, noisy=True, height_bias=start.get("terrain_bias")
+            motion_frame_index, self.command_frame_offsets, self.motion
         )
         command = initial_command
         initial_state = state
@@ -409,8 +390,7 @@ class TrainingUpdates:
                 normalized_xi,
                 command,
                 action_perturbation=perturbation,
-                previous_target=previous_target, terrain_map=terrain_map, terrain_pose=terrain_pose,
-                height_bias=start.get("terrain_bias"),
+                previous_target=previous_target,
             )
             if self.robot.has_action_delay:
                 previous_target = self.default_joint_pos + xi[:, 1:1 + self.robot.num_joints] + self.action_scale * last_action
@@ -447,7 +427,6 @@ class TrainingUpdates:
                 start["init_root"],
                 start["init_f"],
                 previous_target,
-                last_action, terrain_map, terrain_pose,
             )
         )
         actor_return, survival_weights, final_survival = transforms.compute_actor_return(
@@ -574,9 +553,6 @@ class TrainingUpdates:
                 start["init_root"].repeat(self.horizon + 1, 1),
                 start["init_f"].repeat(self.horizon + 1),
                 critic_previous_target,
-                torch.cat((start["last_action"][None], torch.stack([a.detach() for a in rollout_actions])), 0).flatten(0, 1),
-                start["terrain_map"].repeat(self.horizon + 1, 1) if "terrain_map" in start else None,
-                start["terrain_pose"].repeat(self.horizon + 1, 1) if "terrain_pose" in start else None,
             ).view(self.horizon + 1, batch_size, -1)
         self.critic.norm.update(critic_features)
         with torch.no_grad():

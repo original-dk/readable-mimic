@@ -44,6 +44,32 @@ def test_selector_keeps_legal_candidates_and_clip_identity():
         LegalStartSelector(motion, empty)
 
 
+def test_flat_foot_filter_keeps_php_and_ranks_only_remaining_starts(monkeypatch):
+    from readable_mimic import motion_starts
+    from readable_mimic.grad_optimization import GradientOptimizationConfig, ModelRankedReset
+
+    motion, collision_mask = motion_with_holes()
+    motion.files = ("flat.csv", "parkour.npz")
+    motion.names = ("flat", "parkour")
+    motion._clip_bounds = [(0, 119), (120, 239)]
+    motion.device, motion.num_frames = "cpu", 240
+    robot = SimpleNamespace(mjcf_path="unused.xml", joint_names=())
+    config = SimpleNamespace(reset_foot_clearance_cm=3.0, max_episode_steps=500, reset_foot_bodies=())
+    monkeypatch.setattr(motion_starts.mujoco, "MjModel", SimpleNamespace(from_xml_path=lambda _: None))
+    heights = np.full(120, 0.03)
+    heights[:10] = 0.04
+    monkeypatch.setattr(motion_starts, "clip_foot_heights", lambda *_: heights)
+
+    motion_starts.restrict_flat_starts(motion, robot, config, tail=1)
+    combined = motion._start_selector.mask
+    assert not combined[:10].any()
+    torch.testing.assert_close(combined[10:], collision_mask[10:])
+    sampler = ModelRankedReset(motion, GradientOptimizationConfig())
+    assert sampler.ranking_frames()[0] == 10
+    assert combined[sampler.ranking_frames()].all()
+    assert combined[sampler.sample(512)].all()
+
+
 @pytest.mark.parametrize("failure,evaluation,explicit", [(False, False, False), (True, False, False),
                                                         (False, False, True), (False, True, True)])
 def test_reset_selects_once_after_all_candidate_strategies(failure, evaluation, explicit):
@@ -52,9 +78,9 @@ def test_reset_selects_once_after_all_candidate_strategies(failure, evaluation, 
     env = TrackingEnv.__new__(TrackingEnv)
     env.motion, env.evaluation = motion, evaluation
     env.robot_description = SimpleNamespace(domain_randomization=None)
-    env.scene_clip_ids = torch.tensor([0, 1])
+    env.terrain_atlas = None
     proposed = torch.tensor([60, 160])
-    env.sample_motion_frames = lambda count, clips: proposed
+    env.sample_motion_frames = lambda count: proposed if failure else motion.select_start_frames(proposed)
     env.failure_reset = (SimpleNamespace(choose=lambda ids, frames: torch.tensor([80, 180])) if failure else None)
     received = []
     class ReachedState(Exception):

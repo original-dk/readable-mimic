@@ -20,6 +20,10 @@ def prepare_evaluation_terrain(motion, robot, variant=None):
             "Evaluate PHP terrain policies one motion at a time with --motions <prepared motion name>"
         )
     path = Path(motion.files[0])
+    if path.suffix == ".csv":
+        if variant is not None:
+            raise ValueError("--terrain-variant requires a PHP motion")
+        return replace(robot, terrain_boxes=(), terrain_scenes=(), terrain_motion_names=()), None, None
     scene = dict(zip(robot.terrain_motion_names, robot.terrain_scenes))[path.name]
     if variant is None:
         selected = replace(

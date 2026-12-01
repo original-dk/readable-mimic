@@ -68,9 +68,8 @@ def terrain_trainer(tmp_path):
     entries.sort(key=lambda e: e["file"])
     manifest = output / "terrain_manifest.json"
     manifest.write_text(json.dumps({"motions": entries}))
-    config = load_config(ROOT / "config.stairs.json")
-    config.motion_dir = str(output / "motions")
-    config.scene_path = None
+    config = load_config(ROOT / "config.json")
+    config.motion_dir = None
     config.terrain_manifest = str(manifest)
     config.device = "cpu"
     config.num_envs = 4
@@ -96,10 +95,58 @@ def test_terrain_bank_uses_replay_clip_and_mirrors_yaw_boxes(terrain_trainer):
     torch.testing.assert_close(
         height_at(probes, reflected), height_at(probes * torch.tensor([1.0, -1.0]), mirror_boxes(reflected))
     )
-    clips = torch.tensor([0, 1] * 100)
-    chosen = trainer.model_reset.sample(len(clips), clips=clips)
-    torch.testing.assert_close(torch.searchsorted(motion.clip_end, chosen), clips)
-    assert motion.contact_valid[:, :2].any(0).all()
+    chosen = trainer.model_reset.sample(200)
+    assert torch.searchsorted(motion.clip_end, chosen).unique().numel() == 2
+    assert motion.ref_foot_contact.any(0).all()
+
+
+def test_terrain_atlas_shares_flat_regions_without_overlapping_boxes():
+    from types import SimpleNamespace
+    from readable_mimic.terrain import TerrainAtlas
+
+    boxes = ((0, 0, 0.1, 1, 0, 0, 0, 1, 1, 0.2),)
+    motion = SimpleNamespace(device="cpu", base_pos_w=torch.zeros(10, 3), clip_len=torch.full((5,), 2))
+    atlas = TerrainAtlas(motion, ((), boxes, (), boxes, ()))
+    torch.testing.assert_close(atlas.clip_scenes, torch.tensor([0, 1, 0, 1, 0]))
+    assert len(atlas.boxes) == 1
+    probes = atlas.origins[:, None, :2]
+    torch.testing.assert_close(height_at(probes, atlas.boxes).flatten(), torch.tensor([0.0, 0.2]))
+
+
+def test_one_environment_resets_across_maps_in_reference_coordinates(terrain_trainer, monkeypatch):
+    from readable_mimic.env import TrackingEnv
+
+    trainer = terrain_trainer
+    motion = trainer.motion
+
+    class Simulation:
+        def apply_xi(self, *_):
+            pass
+
+        def reset(self, _, state):
+            self.values = state
+
+        def state(self):
+            return self.values
+
+    sim = Simulation()
+
+    def create_sim(_, count, *_args):
+        assert count == 1
+        return sim
+
+    monkeypatch.setattr("readable_mimic.env.create_simulation", create_sim)
+    env = TrackingEnv(trainer.config.simulation, 1, trainer.robot, motion, trainer.task,
+                      "cpu", evaluation=True, backend="genesis", reset_sampler=trainer.model_reset)
+    positions = []
+    for clip in (0, 1, 0):
+        frames = motion.clip_start[clip:clip + 1]
+        env.reset(torch.tensor([0]), frames)
+        expected = motion.ref_state(frames)[0]
+        torch.testing.assert_close(env.state()[0], expected, atol=1e-5, rtol=0)
+        positions.append(sim.state()[0])
+    assert torch.dist(positions[0], positions[1]) > 5
+    torch.testing.assert_close(positions[0], positions[2])
 
 
 def test_joint_training_updates_use_matching_terrain_after_replay_and_mirror(terrain_trainer):
@@ -126,14 +173,13 @@ def test_joint_training_updates_use_matching_terrain_after_replay_and_mirror(ter
                 "init_f": starts,
                 "init_root": transforms.flatten_state(motion.ref_state(starts))[:, :7],
                 "episode_step": torch.full((4,), step),
-                "terrain_bias": torch.zeros(4, 1),
             }
         )
     windows = trainer.buffer.sample_windows(4)
     assert "motion_frame_index" in windows
-    windows["terrain_map"] = motion.terrain_bank.for_frames(windows["motion_frame_index"])
+    windows["terrain_boxes"] = motion.terrain_bank.for_frames(windows["motion_frame_index"])
     mirrored = trainer.updates.mirror_windows(windows, 2)
-    torch.testing.assert_close(mirrored["terrain_map"][:2], mirror_boxes(windows["terrain_map"][:2]))
+    torch.testing.assert_close(mirrored["terrain_boxes"][:2], mirror_boxes(windows["terrain_boxes"][:2]))
     for value in (
         *trainer.updates.update_world_model(),
         *trainer.updates.update_actor(),
@@ -144,14 +190,14 @@ def test_joint_training_updates_use_matching_terrain_after_replay_and_mirror(ter
 
 def test_evaluation_variant_switches_geometry_and_contacts_without_rewriting_data(terrain_trainer):
     import hashlib
-
-    from readable_mimic.contact_inputs import attach_contact_inputs, terrain_scan
     from readable_mimic.evaluate import load_evaluation_motion, parse_args
     from readable_mimic.evaluation_terrain import prepare_evaluation_terrain
+    from readable_mimic.terrain import height_scan, terrain_motion_source
 
     trainer = terrain_trainer
+    files, loader, _ = terrain_motion_source(None, trainer.robot, trainer.config.terrain_manifest)
     motion = load_evaluation_motion(
-        trainer.config.motion_dir, trainer.robot, trainer.kinematics, "cpu", "raised__standing_motion"
+        None, trainer.robot, trainer.kinematics, "cpu", "raised__standing_motion", files=files, loader=loader
     )
     path = Path(motion.files[0])
     terrain_path = path.with_name(path.name.replace("_motion.npz", "_terrain.npy"))
@@ -174,13 +220,11 @@ def test_evaluation_variant_switches_geometry_and_contacts_without_rewriting_dat
     assert info["geometry_changed_from_prepared"]
     assert not overrides[motion.files[0]]["contact_flags"][:, :2].any()
     np.testing.assert_array_equal(overrides[motion.files[0]]["qpos"], original_qpos)
-    attach_contact_inputs(motion, robot, trainer.config, archives=overrides)
     frames = torch.tensor([0])
     state = motion.ref_state(frames)
-    scan = terrain_scan(state, motion, (9, 7), frames=frames)
+    scan = height_scan(state, robot.terrain_boxes)
     torch.testing.assert_close(scan, -state[0][:, 2:3].expand_as(scan))
-    torch.testing.assert_close(motion.terrain_bank.for_frames(frames)[0, 0, 0], torch.tensor(3.0))
-    assert not motion.contact_flags[:, :2].any()
+    assert robot.terrain_boxes[0][0] == 3.0
     robot, overrides, info = prepare_evaluation_terrain(motion, trainer.robot, 2)
     assert info["ref_penetration_max_m"] > 0.09 and not info["ref_geometry_clear_5mm"]
     assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
@@ -190,15 +234,14 @@ def test_evaluation_variant_switches_geometry_and_contacts_without_rewriting_dat
     with pytest.raises(ValueError, match="variant"):
         prepare_evaluation_terrain(motion, trainer.robot, 10)
     flat = load_evaluation_motion(
-        trainer.config.motion_dir, trainer.robot, trainer.kinematics, "cpu", "flat__standing_motion"
+        None, trainer.robot, trainer.kinematics, "cpu", "flat__standing_motion", files=files, loader=loader
     )
     robot, overrides, info = prepare_evaluation_terrain(flat, trainer.robot, 7)
     assert not info["geometry_changed_from_prepared"]
-    attach_contact_inputs(flat, robot, trainer.config, archives=overrides)
-    assert flat.contact_flags[:, :2].any()
+    assert overrides[flat.files[0]]["contact_flags"][:, :2].any()
 
 
-def test_genesis_fixed_terrain_groups_have_different_collision_heights(tmp_path, monkeypatch):
+def test_genesis_shared_terrain_can_switch_collision_heights_on_reset(tmp_path, monkeypatch):
     """Optional real-physics test, run on a server with the Genesis extra installed."""
     pytest.importorskip("genesis")
     from dataclasses import replace
@@ -206,43 +249,34 @@ def test_genesis_fixed_terrain_groups_have_different_collision_heights(tmp_path,
     from test_pipeline import tiny_trainer
 
     from readable_mimic.sim_genesis import GenesisSim
+    from readable_mimic.terrain import TerrainAtlas
+    from types import SimpleNamespace
 
     trainer = tiny_trainer.__wrapped__(tmp_path, monkeypatch)
     template = trainer.robot
     joints = template.joint_names
     robot = replace(
         template,
-        terrain_scenes=(
-            ((0.0, 0.0, 0.05, 1.0, 0.0, 0.0, 0.0, 2.0, 2.0, 0.1),),
-            ((0.0, 0.0, 0.15, 1.0, 0.0, 0.0, 0.0, 2.0, 2.0, 0.3),),
-        ),
-        terrain_motion_names=("a.npz", "b.npz"),
         joint_stiffness={n: 5.0 for n in joints},
         joint_damping={n: 1.0 for n in joints},
         joint_effort_limit={n: 20.0 for n in joints},
         joint_armature={n: 0.01 for n in joints},
     )
-    sim = GenesisSim(robot, 4, "cpu", trainer.config.simulation, trainer.config.genesis)
+    motion = SimpleNamespace(device="cpu", base_pos_w=torch.zeros(4, 3), clip_len=torch.tensor([2, 2]))
+    atlas = TerrainAtlas(motion, ((), ((0.0, 0.0, 0.15, 1.0, 0.0, 0.0, 0.0, 2.0, 2.0, 0.3),)))
+    sim = GenesisSim(replace(robot, terrain_boxes=atlas.boxes), 1, "cpu", trainer.config.simulation, trainer.config.genesis)
     try:
-        torch.testing.assert_close(sim.scene_clip_ids, torch.tensor([0, 0, 1, 1]))
-        p = torch.zeros(4, 3)
-        p[:, 2] = 1.2
-        sim.reset(
-            torch.arange(4),
-            (
-                p,
-                torch.eye(3).expand(4, 3, 3),
-                torch.zeros(4, 3),
-                torch.zeros(4, 3),
-                torch.zeros(4, 2),
-                torch.zeros(4, 2),
-            ),
-        )
-        for _ in range(60):
-            sim.step(torch.zeros(4, 2))
-        heights = sim.state()[0][:, 2]
-        assert float(heights[2:].mean() - heights[:2].mean()) > 0.12
-        torch.testing.assert_close(heights[0], heights[1], atol=1e-4, rtol=1e-4)
-        torch.testing.assert_close(heights[2], heights[3], atol=1e-4, rtol=1e-4)
+        heights = []
+        for scene_id in (0, 1, 0):
+            p = atlas.origins[scene_id:scene_id + 1] + torch.tensor([0.0, 0.0, 1.2])
+            sim.reset(torch.arange(1), (
+                p, torch.eye(3)[None], torch.zeros(1, 3), torch.zeros(1, 3),
+                torch.zeros(1, 2), torch.zeros(1, 2),
+            ))
+            for _ in range(60):
+                sim.step(torch.zeros(1, 2))
+            heights.append(sim.state()[0][0, 2])
+        assert float(heights[1] - heights[0]) > 0.2
+        torch.testing.assert_close(heights[0], heights[2], atol=1e-4, rtol=1e-4)
     finally:
         sim.scene.destroy()
