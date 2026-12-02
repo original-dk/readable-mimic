@@ -97,6 +97,10 @@ class FuncEncoder(nn.Module):
         self.query_embed = nn.Parameter(torch.randn(1, num_queries, embed_dim) * 0.02)
         self.q_proj = nn.Linear(embed_dim, embed_dim)
         self.kv_proj = nn.Linear(embed_dim, 2 * embed_dim)
+        head_dim = embed_dim // num_heads
+        self.q_norm = nn.LayerNorm(head_dim)
+        self.k_norm = nn.LayerNorm(head_dim)
+        self.attended_norm = nn.LayerNorm(num_queries * embed_dim)
         self.network = mlp(
             state_dim + num_queries * (embed_dim + 3), list(hidden_dims), latent_dim, activation=nn.SiLU,
         )
@@ -119,11 +123,11 @@ class FuncEncoder(nn.Module):
         queries = self.query_encoder(state_input).unsqueeze(1) + self.query_embed
 
         head_dim = self.embed_dim // self.num_heads
-        q = self.q_proj(queries).view(n, self.num_queries, self.num_heads, head_dim).transpose(1, 2)
+        q = self.q_norm(self.q_proj(queries).view(n, self.num_queries, self.num_heads, head_dim).transpose(1, 2))
         k, v = self.kv_proj(tokens).view(n, self.num_tokens, 2, self.num_heads, head_dim).unbind(2)
-        k, v = k.transpose(1, 2), v.transpose(1, 2)
+        k, v = self.k_norm(k.transpose(1, 2)), v.transpose(1, 2)
         weights = ((q @ k.transpose(-2, -1)) * (head_dim ** -0.5)).softmax(dim=-1)
-        attended = (weights @ v).transpose(1, 2).reshape(n, self.num_queries * self.embed_dim)
+        attended = self.attended_norm((weights @ v).transpose(1, 2).reshape(n, self.num_queries * self.embed_dim))
         attended_xyz = (weights.mean(dim=1) @ xyz).reshape(n, self.num_queries * 3)
 
         latent = torch.tanh(self.network(torch.cat((state_input, attended, attended_xyz), -1)))
