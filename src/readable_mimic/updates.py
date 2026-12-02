@@ -493,9 +493,8 @@ class TrainingUpdates:
             set_requires_grad(self.trainable_actor, True)
             # Group independent policy evaluations while keeping the activation
             # memory bounded independently of the imagination horizon.
-            chunk = 1 if self.func_encoder is not None else 4
-            for start_step in range(0, self.horizon, chunk):
-                steps = slice(start_step, start_step + chunk)
+            for start_step in range(0, self.horizon, 4):
+                steps = slice(start_step, start_step + 4)
                 surrogate = self.policy_gradient_loss(
                     flat(policy_histories[steps]), flat(policy_inputs_history[steps]),
                     weighted_gradients[steps].flatten(0, 1) / batch_size,
