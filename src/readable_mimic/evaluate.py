@@ -36,6 +36,8 @@ def parse_args(argv=None):
     parser.add_argument("--func-encoder", help="Use a supervised task encoder with this checkpoint's frozen decoder.")
     parser.add_argument("--terrain-source", choices=("geometry", "lidar"), default="geometry",
                         help="Source of the func encoder's 17×11 height scan.")
+    parser.add_argument("--lidar-fill", action="store_true",
+                        help="Fill unknown LiDAR cells with iterative 3×3 minimum propagation.")
     parser.add_argument("--output-dir", default="videos", help="One MP4 per selected trajectory.")
     parser.add_argument("--config", default="config.json")
     parser.add_argument("--dr", help="Fixed DR JSON, shared with deployment playback.")
@@ -183,6 +185,7 @@ def render_motion(
     start_frame=None,
     func_encoder=None,
     lidar=None,
+    lidar_fill=False,
 ):
     command_frame_offsets = torch.arange(1, command_frames + 1, device=env.device)
     env_indices = torch.tensor([0], device=env.device)
@@ -223,6 +226,10 @@ def render_motion(
                 else:
                     scan, known = lidar.scan(state, reset=lidar_reset)
                     known_sum += known.float().mean()
+                    if lidar_fill:
+                        from .lidar import fill_unknown_scan
+
+                        scan = fill_unknown_scan(scan, known, state)
                     lidar_reset = False
                 action = actor.decode(history, func_encoder(history, goal, scan)).clamp(-20, 20)
             transition = env.step(action)
@@ -408,6 +415,7 @@ def main(argv=None):
                 start_frame=arguments.start_frame,
                 func_encoder=func_encoder,
                 lidar=lidar,
+                lidar_fill=arguments.lidar_fill,
             )
             print(f"Saved {output_path.resolve()}", flush=True)
 

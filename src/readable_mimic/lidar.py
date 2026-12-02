@@ -203,6 +203,23 @@ def scan_world_xy(state, shape):
     return p[..., None, :2] + grid @ yaw_mat(rotation)[..., :2, :2].transpose(-1, -2)
 
 
+def fill_unknown_scan(scan, known, state, shape=HEIGHT_SCAN_SHAPE, steps=16):
+    """Fill unknown scan cells via iterative 3x3 minimum propagation, falling back to z=0."""
+    if known.all():
+        return scan
+    grid = scan.view(-1, 1, *shape)
+    mask = known.view(-1, 1, *shape)
+    cur = torch.where(mask, grid, torch.inf)
+    for _ in range(steps):
+        if mask.all():
+            break
+        propagated = -F.max_pool2d(-cur, 3, stride=1, padding=1)
+        cur = torch.where(mask, cur, propagated)
+        mask = torch.isfinite(cur)
+    fallback = (-state[0][..., 2:3]).view(-1, 1, 1, 1)
+    return torch.where(mask, cur, fallback).view_as(scan)
+
+
 class LidarPerception:
     """Causal range scan and elevation map for one evaluation environment."""
 
