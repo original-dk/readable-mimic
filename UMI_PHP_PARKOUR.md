@@ -1,6 +1,6 @@
 # UMI PHP Parkour (`0.10.2_umi_php_cnn`)
 
-本文档记录 `readable-mimic` 从 ACP 两阶段显式接触点路线转向 **UMI（Universal Motion Interface）+ 任务编码器（`FuncEncoder`）** 路线的架构演进、消融实验、数据流以及完整的训练与评估指令。
+本文档记录 `readable-mimic` 从 ACP 两阶段显式接触点路线转向 **UMI（Universal Motion Interface）+ 任务编码器（`FuncEncoder`）** 路线的架构演进、消融实验、三版架构数据流对比以及完整的训练与评估指令。
 
 ---
 
@@ -20,20 +20,20 @@
 
 ---
 
-## 2. 演进历程与 `636a33f` 设计说明（MLP → CNN v1 → 主干直连 Cross-Attention CNN）
+## 2. 架构演进与设计说明（MLP Baseline → ACP-style CrossCNN → DS-CrossCNN）
 
 ### 2.1 从 `-4.0` 空洞到「轻噪声训练 + `--lidar-fill` 感知修复」
 - **问题定位**：`0.10.0` 纯干净几何训练的模型在 `--terrain-source lidar` 下失败率高，离线排查证实已知格点测距误差仅 `2.8 mm`，失败根因是头部 LiDAR 在开局和地图重置时，机身下方与后方约 `48%` 格点为未知哨兵值 `-4.0`。
 - **训练加 `-4.0` 遮挡的副作用**：直接搬用 `v0.8.3` 的重噪声（`uniform=0.1, episode_bias=0.05`）和随机 `-4.0` 遮挡会糊掉 box 边缘，导致动作僵硬；高比例后方 `-4.0` 遮挡又容易让 MLP 在 `geometry` 和 `lidar` 两种分布间互相拉扯。
 - **最终收敛方案**：对齐 ACP 论文的仿真训练与感知端修复思路——训练端仅加轻噪声（`uniform: 0.01`, `episode_bias: 0.01`，无 `-4.0` 遮挡），评估/推理端启用 `--lidar-fill`（`fill_unknown_scan`，纯因果迭代 `3×3` 最小池化传播，无 Oracle 泄露）。实测 MLP 14000 轮 + `--lidar-fill` 在 `lidar` 下即达到 **0 失败、`sim_r = 0.884`**（干净 `geometry` 基准的 `98.5%`）。
 
-### 2.2 为什么从 MLP → CNN v1 → `636a33f` 主干直连 Cross-Attention？
-1. **第一版 CNN (`acef2f8`) 为什么比 MLP 差？**
-   - **本体历史被强行压窄（最大瓶颈）**：`observation_history (5×93) + goal (3) = 468` 维包含了步态相位、左右脚切换与速度趋势等关键信息。MLP 将这 468 维直接送入 `512 → 256 → 128 → 32`；而 CNN v1 先用 `state_encoder` 把它压进了 **64 维瓶颈**，并将输出头缩成了 `256 → 128`，导致 Step 1 误差反而比 MLP 高了近 30%。
+### 2.2 为什么提出 **DS-CrossCNN（Direct-State Cross-Attention CNN）**？
+1. **ACP-style CrossCNN（瓶颈版）为什么反而不如 MLP Baseline？**
+   - **本体历史被强行压窄（最大瓶颈）**：`observation_history (5×93) + goal (3) = 468` 维包含了步态相位、左右脚切换与速度趋势等关键信息。MLP Baseline 将这 468 维直接送入 `512 → 256 → 128 → 32`；而直接照搬 ACP 思路的 CrossCNN 先用 `state_encoder` 把它压进了 **64 维瓶颈**，并将输出头缩成了 `256 → 128`，导致 Step 1 误差反而比 MLP 高了近 30%（ACP 论文里 Cross-Attention 只做上层接触点规划、高频步态由独立的下游 Tracker 负责，而 UMI 中 `FuncEncoder` 同时承担感知与步态相位映射）。
    - **高度幅值被归一化抹平**：`token_norm (LayerNorm)` 对空间 token 做零均值单位方差归一化，削弱了“矮台阶 vs 高台”的绝对高度幅值。
-   - **早期全分辨率 3 层 128 通道 CNN 过重**：在 64 步 BPTT 中显存暴增且速度腰斩；改为 `Conv2d(2, 32, 3, padding=1)`（保留 `17×11` 10 cm 边缘）→ `Conv2d(32, 64, 3, stride=2, padding=1)`（`9×6 = 54` token）后，计算量降 14 倍且不再需要 checkpoint 重算。
-2. **`636a33f` 的核心改进（为什么有效）**：
-   - **保留完整本体直连主干**：`state_input (468)` 不再经过 64 维压缩，直接进入原版宽度的 `self.network (512 → 256 → 128 → 32)`；`query_encoder` 仅作为旁路生成 4 组地形查询向量，彻底消除本体瓶颈（这与 ACP 中规划器与高频控制解耦的思想一致）。
+   - **全分辨率重型 CNN 算力过剩**：早期 3 层 128 通道全 `17×11` 卷积在 64 步 BPTT 中显存暴增且速度腰斩；改为 `Conv2d(2, 32, 3, padding=1)`（保留 `17×11` 10 cm 边缘）→ `Conv2d(32, 64, 3, stride=2, padding=1)`（`9×6 = 54` token）后，计算量降 14 倍，速度回到与 MLP 接近且不再需要 checkpoint 重算。
+2. **DS-CrossCNN 的核心设计**：
+   - **保留完整本体直连主干**：`state_input (468)` 不再经过 64 维压缩，直接进入原版宽度的 `self.network (512 → 256 → 128 → 32)`；`query_encoder` 仅作为旁路生成 4 组地形查询向量，彻底消除本体信息瓶颈。
    - **去掉 `token_norm` 并引入显式 3D 关注坐标 `attended_xyz`**：除了注意力加权特征 `weights @ V (256)`，额外计算 `mean_head(weights) @ xyz (12)`，将 4 个关注点的真实米制 `(x, y, z)` 直接拼入主干，保留精确的空间位置与绝对高度。
 
 ---
@@ -42,19 +42,31 @@
 
 三组实验在完全相同的 `samples = 16384`、`teacher_reward = 0.105093248` 条件下跑完 1000 轮 Step 1 蒸馏：
 
-| 版本 / Commit | 架构特点 | `latent_mse` ↓ | `action_mse` ↓ | 单轮耗时 | 相对 MLP 变化 |
+| 模型名称 | 架构特点 | `latent_mse` ↓ | `action_mse` ↓ | 单轮耗时 | 相对 MLP 变化 |
 | --- | --- | :---: | :---: | :---: | :---: |
-| **MLP** (`0.10.1_umi_php_low_noise`, `ebdf2c1`) | `history+goal+scan` 直连 `512→256→128→32` | `0.006314` | `0.009871` | `0.682 s` | 基线 |
-| **CNN v1** (`0.10.2_umi_php_cnn`, `acef2f8`) | 本体压进 64D + `token_norm` + `256→128→32` | `0.007909` | `0.012732` | `0.695 s` | `+25.3%` / `+29.0%`（退步） |
-| **CNN v2** (`0.10.2_umi_php_cnn`, `636a33f`) | **本体直连 `512→256→128` + Cross-Attention 旁路 + 3D 坐标** | **`0.005523`** | **`0.008447`** | `0.696 s` | **`-12.5%` / `-14.4%`（明显优于 MLP）** |
+| **MLP Baseline** | `history+goal+scan` 展平直连 `512→256→128→32` | `0.006314` | `0.009871` | `0.682 s` | 基线 |
+| **ACP-style CrossCNN** | 本体压进 64D 瓶颈 + `token_norm` + `256→128→32` | `0.007909` | `0.012732` | `0.695 s` | `+25.3%` / `+29.0%`（退步） |
+| **DS-CrossCNN（当前版）** | **本体直连 `512→256→128` + Cross-Attention 旁路 + 3D 坐标** | **`0.005523`** | **`0.008447`** | `0.696 s` | **`-12.5%` / `-14.4%`（最优）** |
 
-> 速度几乎与纯 MLP 持平（`0.696 s` vs `0.682 s`），但 `latent_mse` 和 `action_mse` 均显著优于 MLP 与 CNN v1。
+> DS-CrossCNN 单轮耗时与纯 MLP 基本持平（`0.696 s` vs `0.682 s`），但 `latent_mse` 与 `action_mse` 均显著优于 MLP Baseline 与 ACP-style CrossCNN。
 
 ---
 
-## 4. 数据流图对比（`636a33f` 之前 vs 之后）
+## 4. 三版架构数据流对比（MLP Baseline vs ACP-style CrossCNN vs DS-CrossCNN）
 
-### 4.1 `636a33f` 之前（CNN v1：`acef2f8`，存在 64D 本体瓶颈与 `token_norm`）
+### 4.1 MLP Baseline
+
+```mermaid
+flowchart TD
+    H["observation_history (B, 5, 93)"] --> RN["RunningNorm + Flatten (B, 465)"]
+    G["goal (B, 3)"] --> CAT["Concat (B, 655)"]
+    S["height_scan (B, 187)"] --> CAT
+    RN --> CAT
+    CAT --> MLP["self.network MLP (655 -> 512 -> 256 -> 128 -> 32) + tanh"]
+    MLP --> Z["motion_latent (B, 32)"]
+```
+
+### 4.2 ACP-style CrossCNN（存在 64D 本体瓶颈与 `token_norm`）
 
 ```mermaid
 flowchart TD
@@ -86,7 +98,7 @@ flowchart TD
     MLP --> Z["motion_latent (B, 32)"]
 ```
 
-### 4.2 `636a33f` 之后（CNN v2：本体直连主干 + 坐标保留 Cross-Attention 旁路）
+### 4.3 DS-CrossCNN（Direct-State Cross-Attention CNN，当前最终版）
 
 ```mermaid
 flowchart TD
@@ -134,7 +146,7 @@ UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis --locked \
   python -m readable_mimic.train_func_encoder \
   --config config.json \
   --checkpoint runs/universal_motion_interface/last.pt \
-  --output runs/umi_php_cnn_v2_step1
+  --output runs/umi_php_ds_crosscnn_step1
 ```
 
 ### Step 2：冻结动力学与解码器的 Replay BPTT 微调
@@ -144,8 +156,8 @@ UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis --locked \
   python -m readable_mimic.train_func_encoder_bptt \
   --config config.json \
   --checkpoint runs/universal_motion_interface/last.pt \
-  --func-encoder runs/umi_php_cnn_v2_step1/last.pt \
-  --output runs/umi_php_cnn_v2 \
+  --func-encoder runs/umi_php_ds_crosscnn_step1/last.pt \
+  --output runs/umi_php_ds_crosscnn \
   --iterations 14000
 ```
 
@@ -163,10 +175,10 @@ UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis --locked \
   python -m readable_mimic.evaluate \
   --config config.json \
   --checkpoint runs/universal_motion_interface/last.pt \
-  --func-encoder runs/umi_php_cnn_v2/last.pt \
+  --func-encoder runs/umi_php_ds_crosscnn/last.pt \
   --motions high-step__run_forward_0.6s_step0.5s_motion \
   --start-frame 0 --duration 30 --seed 0 \
-  --output-dir videos/umi_php_cnn_v2/geometry
+  --output-dir videos/umi_php_ds_crosscnn/geometry
 ```
 
 **头部虚拟 LiDAR + 因果最小传播填充（推荐，部署对齐模式）：**
@@ -175,10 +187,10 @@ UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis --locked \
   python -m readable_mimic.evaluate \
   --config config.json \
   --checkpoint runs/universal_motion_interface/last.pt \
-  --func-encoder runs/umi_php_cnn_v2/last.pt \
+  --func-encoder runs/umi_php_ds_crosscnn/last.pt \
   --motions high-step__run_forward_0.6s_step0.5s_motion \
   --start-frame 0 --duration 30 --seed 0 \
-  --output-dir videos/umi_php_cnn_v2/lidar_fill \
+  --output-dir videos/umi_php_ds_crosscnn/lidar_fill \
   --terrain-source lidar --lidar-fill
 ```
 
@@ -191,10 +203,10 @@ UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis --locked \
   python -m readable_mimic.evaluate \
   --config config.json \
   --checkpoint runs/universal_motion_interface/last.pt \
-  --func-encoder runs/umi_php_cnn_v2/last.pt \
+  --func-encoder runs/umi_php_ds_crosscnn/last.pt \
   --motions "$MOTIONS" \
   --start-frame 0 --duration 30 --seed 0 \
-  --output-dir videos/umi_php_cnn_v2/multi_lidar_fill \
+  --output-dir videos/umi_php_ds_crosscnn/multi_lidar_fill \
   --terrain-source lidar --lidar-fill
 
 # 2. 未见地形变体（例如 --terrain-variant 1）
@@ -202,10 +214,10 @@ UV_PROJECT_ENVIRONMENT=.venv-genesis uv run --extra genesis --locked \
   python -m readable_mimic.evaluate \
   --config config.json \
   --checkpoint runs/universal_motion_interface/last.pt \
-  --func-encoder runs/umi_php_cnn_v2/last.pt \
+  --func-encoder runs/umi_php_ds_crosscnn/last.pt \
   --motions "$MOTIONS" \
   --terrain-variant 1 \
   --start-frame 0 --duration 30 --seed 0 \
-  --output-dir videos/umi_php_cnn_v2/variant1_lidar_fill \
+  --output-dir videos/umi_php_ds_crosscnn/variant1_lidar_fill \
   --terrain-source lidar --lidar-fill
 ```
