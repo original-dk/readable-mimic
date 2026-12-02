@@ -71,7 +71,7 @@ class FuncEncoder(nn.Module):
         history_length,
         latent_dim=32,
         hidden_dims=(256, 128),
-        embed_dim=128,
+        embed_dim=64,
         num_heads=4,
         num_queries=4,
     ):
@@ -88,9 +88,7 @@ class FuncEncoder(nn.Module):
         self.terrain_cnn = nn.Sequential(
             nn.Conv2d(2, 32, 3, padding=1),
             nn.SiLU(),
-            nn.Conv2d(32, 64, 3, padding=1),
-            nn.SiLU(),
-            nn.Conv2d(64, embed_dim, 3, padding=1),
+            nn.Conv2d(32, embed_dim, 3, padding=1),
             nn.SiLU(),
         )
         self.pos_encoder = nn.Linear(2, embed_dim)
