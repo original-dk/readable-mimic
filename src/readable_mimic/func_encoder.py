@@ -69,7 +69,7 @@ class FuncEncoder(nn.Module):
         observation_dim,
         history_length,
         latent_dim=32,
-        hidden_dims=(256, 128),
+        hidden_dims=(512, 256, 128),
         embed_dim=64,
         num_heads=4,
         num_queries=4,
@@ -92,12 +92,14 @@ class FuncEncoder(nn.Module):
             nn.SiLU(),
         )
         self.pos_encoder = nn.Linear(2, embed_dim)
-        self.token_norm = nn.LayerNorm(embed_dim)
-        self.state_encoder = mlp(observation_dim * history_length + 3, [256, embed_dim], embed_dim, activation=nn.SiLU)
+        state_dim = observation_dim * history_length + 3
+        self.query_encoder = mlp(state_dim, [256], embed_dim, activation=nn.SiLU)
         self.query_embed = nn.Parameter(torch.randn(1, num_queries, embed_dim) * 0.02)
         self.q_proj = nn.Linear(embed_dim, embed_dim)
         self.kv_proj = nn.Linear(embed_dim, 2 * embed_dim)
-        self.network = mlp(embed_dim * (1 + num_queries), list(hidden_dims), latent_dim, activation=nn.SiLU)
+        self.network = mlp(
+            state_dim + num_queries * (embed_dim + 3), list(hidden_dims), latent_dim, activation=nn.SiLU,
+        )
 
     def forward(self, observation_history, goal, height_scan):
         batch = height_scan.shape[:-1]
@@ -109,18 +111,20 @@ class FuncEncoder(nn.Module):
             valid.to(height_scan.dtype).reshape(n, 1, rows, cols),
         ), 1)
         tokens = self.terrain_cnn(scan_map).flatten(2).transpose(1, 2) + self.pos_encoder(self.grid_xy)
-        tokens = self.token_norm(tokens)
+        z_tokens = scan_map[:, 0, ::2, ::2].reshape(n, self.num_tokens, 1)
+        xyz = torch.cat((self.grid_xy.expand(n, -1, -1), z_tokens), -1)
 
         history = self.observation_normalizer(observation_history).flatten(-2).reshape(n, -1)
-        state_feat = self.state_encoder(torch.cat((history, goal.reshape(n, 3)), -1))
-        queries = state_feat.unsqueeze(1) + self.query_embed
+        state_input = torch.cat((history, goal.reshape(n, 3)), -1)
+        queries = self.query_encoder(state_input).unsqueeze(1) + self.query_embed
 
         head_dim = self.embed_dim // self.num_heads
         q = self.q_proj(queries).view(n, self.num_queries, self.num_heads, head_dim).transpose(1, 2)
         k, v = self.kv_proj(tokens).view(n, self.num_tokens, 2, self.num_heads, head_dim).unbind(2)
         k, v = k.transpose(1, 2), v.transpose(1, 2)
-        attended = ((q @ k.transpose(-2, -1)) * (head_dim ** -0.5)).softmax(dim=-1) @ v
-        attended = attended.transpose(1, 2).reshape(n, self.num_queries * self.embed_dim)
+        weights = ((q @ k.transpose(-2, -1)) * (head_dim ** -0.5)).softmax(dim=-1)
+        attended = (weights @ v).transpose(1, 2).reshape(n, self.num_queries * self.embed_dim)
+        attended_xyz = (weights.mean(dim=1) @ xyz).reshape(n, self.num_queries * 3)
 
-        latent = torch.tanh(self.network(torch.cat((state_feat, attended), -1)))
+        latent = torch.tanh(self.network(torch.cat((state_input, attended, attended_xyz), -1)))
         return latent.reshape(*batch, -1)
