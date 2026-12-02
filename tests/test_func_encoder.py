@@ -164,3 +164,23 @@ def test_config_validates_height_scan_noise(tmp_path):
     bad.write_text(json.dumps(base), encoding="utf-8")
     with pytest.raises(ValueError, match="unknown_fraction"):
         load_config(bad, restore_training_config=False)
+
+
+def test_cross_attention_cnn_func_encoder_handles_holes_and_compiles():
+    encoder = FuncEncoder(observation_dim=12, history_length=3, embed_dim=32, num_heads=4, num_queries=2, hidden_dims=(16,))
+    history = torch.randn(2, 4, 3, 12)
+    goal = torch.randn(2, 4, 3)
+    scan = torch.randn(2, 4, 187, requires_grad=True)
+    masked = torch.where(torch.arange(187) < 80, -4.0, scan)
+
+    out = encoder(history, goal, masked)
+    assert out.shape == (2, 4, 32)
+    assert torch.isfinite(out).all() and (out.abs() <= 1.0).all()
+
+    all_unknown = encoder(history[:, 0], goal[:, 0], torch.full((2, 187), -4.0))
+    assert all_unknown.shape == (2, 32) and torch.isfinite(all_unknown).all()
+
+    compiled = torch.compile(encoder, backend="aot_eager", fullgraph=True)
+    compiled_out = compiled(history[0], goal[0], masked[0])
+    grad = torch.autograd.grad(compiled_out.square().sum(), scan)[0]
+    assert torch.isfinite(compiled_out).all() and torch.isfinite(grad).all()

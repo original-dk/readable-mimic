@@ -4,6 +4,7 @@ import math
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from .common import RunningNorm, mlp
 from .rotations import yaw_mat
@@ -64,12 +65,63 @@ def randomize_height_scan(scan, noise, height_bias=None, unknown_height=-4., sha
 
 
 class FuncEncoder(nn.Module):
-    def __init__(self, observation_dim, history_length, latent_dim=32, hidden_dims=(512, 256, 128)):
+    def __init__(
+        self,
+        observation_dim,
+        history_length,
+        latent_dim=32,
+        hidden_dims=(256, 128),
+        embed_dim=128,
+        num_heads=4,
+        num_queries=4,
+    ):
         super().__init__()
+        if embed_dim % num_heads != 0:
+            raise ValueError("embed_dim must be divisible by num_heads")
+        self.embed_dim, self.num_heads, self.num_queries = embed_dim, num_heads, num_queries
         self.observation_normalizer = RunningNorm(observation_dim)
-        input_dim = observation_dim * history_length + 3 + math.prod(HEIGHT_SCAN_SHAPE)
-        self.network = mlp(input_dim, list(hidden_dims), latent_dim, activation=nn.SiLU)
+        rows, cols = HEIGHT_SCAN_SHAPE
+        x = (torch.arange(rows, dtype=torch.float32) - (rows - 1) / 2) * 0.1
+        y = (torch.arange(cols, dtype=torch.float32) - (cols - 1) / 2) * 0.1
+        gx, gy = torch.meshgrid(x, y, indexing="ij")
+        self.register_buffer("grid_xy", torch.stack((gx.flatten(), gy.flatten()), -1))
+        self.terrain_cnn = nn.Sequential(
+            nn.Conv2d(2, 32, 3, padding=1),
+            nn.SiLU(),
+            nn.Conv2d(32, 64, 3, padding=1),
+            nn.SiLU(),
+            nn.Conv2d(64, embed_dim, 3, padding=1),
+            nn.SiLU(),
+        )
+        self.pos_encoder = nn.Linear(2, embed_dim)
+        self.token_norm = nn.LayerNorm(embed_dim)
+        self.state_encoder = mlp(observation_dim * history_length + 3, [256, embed_dim], embed_dim, activation=nn.SiLU)
+        self.query_embed = nn.Parameter(torch.randn(1, num_queries, embed_dim) * 0.02)
+        self.q_proj = nn.Linear(embed_dim, embed_dim)
+        self.kv_proj = nn.Linear(embed_dim, 2 * embed_dim)
+        self.network = mlp(embed_dim * (1 + num_queries), list(hidden_dims), latent_dim, activation=nn.SiLU)
 
     def forward(self, observation_history, goal, height_scan):
-        history = self.observation_normalizer(observation_history).flatten(-2)
-        return torch.tanh(self.network(torch.cat((history, goal, height_scan), -1)))
+        batch = height_scan.shape[:-1]
+        n = math.prod(batch)
+        rows, cols = HEIGHT_SCAN_SHAPE
+        valid = height_scan > -3.5
+        scan_map = torch.cat((
+            torch.where(valid, height_scan, 0.0).reshape(n, 1, rows, cols),
+            valid.to(height_scan.dtype).reshape(n, 1, rows, cols),
+        ), 1)
+        tokens = self.terrain_cnn(scan_map).flatten(2).transpose(1, 2) + self.pos_encoder(self.grid_xy)
+        tokens = self.token_norm(tokens)
+
+        history = self.observation_normalizer(observation_history).flatten(-2).reshape(n, -1)
+        state_feat = self.state_encoder(torch.cat((history, goal.reshape(n, 3)), -1))
+        queries = state_feat.unsqueeze(1) + self.query_embed
+
+        head_dim = self.embed_dim // self.num_heads
+        q = self.q_proj(queries).view(n, self.num_queries, self.num_heads, head_dim).transpose(1, 2)
+        k, v = self.kv_proj(tokens).view(n, rows * cols, 2, self.num_heads, head_dim).unbind(2)
+        attended = F.scaled_dot_product_attention(q, k.transpose(1, 2), v.transpose(1, 2))
+        attended = attended.transpose(1, 2).reshape(n, self.num_queries * self.embed_dim)
+
+        latent = torch.tanh(self.network(torch.cat((state_feat, attended), -1)))
+        return latent.reshape(*batch, -1)
