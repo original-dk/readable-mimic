@@ -138,10 +138,15 @@ def test_height_scan_noise_and_missing_patch_match_v083_semantics():
 
 def test_height_scan_noise_compiles_with_finite_gradients():
     clean = torch.zeros(4, 187, requires_grad=True)
-    noise = {"uniform": 0.1, "episode_bias": 0.05, "unknown_fraction": [0.2, 0.4]}
+    noise = {
+        "uniform": 0.01, "episode_bias": 0.01,
+        "unknown_fraction": [0.0, 0.25], "unknown_probability": 0.5,
+        "rear_unknown_probability": 1.0,
+    }
     compiled = torch.compile(randomize_height_scan, backend="aot_eager", fullgraph=True)
     randomized = compiled(clean, noise, height_bias=torch.zeros(4, 1))
-    assert (randomized == -4.0).any()
+    assert (randomized.view(4, 17, 11)[:, :6] == -4.0).all()
+    assert (randomized.view(4, 17, 11)[:, 9:] != -4.0).any()
     gradient = torch.autograd.grad(randomized.square().sum(), clean)[0]
     assert torch.isfinite(randomized).all() and torch.isfinite(gradient).all()
 

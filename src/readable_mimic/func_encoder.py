@@ -51,6 +51,17 @@ def missing_scan_patch(scan, fraction, probability=1., shape=HEIGHT_SCAN_SHAPE):
     return enabled & ((x - cx).abs() < width / 2) & ((y - cy).abs() < height / 2)
 
 
+def rear_scan_mask(scan, probability=0., shape=HEIGHT_SCAN_SHAPE):
+    """Mask rear rows (x <= cutoff) to match head-mounted LiDAR blind spots."""
+    if probability == 0:
+        return torch.zeros_like(scan, dtype=torch.bool)
+    rows, cols = shape
+    x = (torch.arange(rows, device=scan.device, dtype=scan.dtype) - (rows - 1) / 2).repeat_interleave(cols)
+    cutoff = torch.empty_like(scan[..., :1]).uniform_(-2.5, .5)
+    enabled = torch.rand_like(cutoff) < probability
+    return enabled & (x <= cutoff)
+
+
 def randomize_height_scan(scan, noise, height_bias=None, unknown_height=-4., shape=HEIGHT_SCAN_SHAPE):
     amount = noise["uniform"]
     if amount:
@@ -59,7 +70,7 @@ def randomize_height_scan(scan, noise, height_bias=None, unknown_height=-4., sha
         scan = scan + height_bias
     missing = missing_scan_patch(
         scan, noise.get("unknown_fraction", (0., 0.)), noise.get("unknown_probability", 1.), shape=shape,
-    )
+    ) | rear_scan_mask(scan, noise.get("rear_unknown_probability", 0.), shape=shape)
     return torch.where(~missing, scan, unknown_height)
 
 

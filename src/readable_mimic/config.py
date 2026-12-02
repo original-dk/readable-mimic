@@ -99,18 +99,20 @@ def load_config(path="config.json", resume=None, *, restore_training_config=True
         raise ValueError("Terrain manifests require Genesis")
     noise = values["height_scan_noise"]
     required = {"uniform", "episode_bias"}
+    allowed = required | {"unknown_fraction", "unknown_probability", "rear_unknown_probability"}
     if (
         not required <= set(noise)
-        or set(noise) - required - {"unknown_fraction", "unknown_probability"}
+        or set(noise) - allowed
         or any(not math.isfinite(noise[k]) or noise[k] < 0 for k in required)
     ):
         raise ValueError("height_scan_noise requires nonnegative finite uniform and episode_bias")
     bounds = noise.get("unknown_fraction", (0., 0.))
     if len(bounds) != 2 or not all(math.isfinite(x) for x in bounds) or not 0 <= bounds[0] <= bounds[1] < 1:
         raise ValueError("height_scan_noise.unknown_fraction must be [min,max] within [0,1)")
-    probability = noise.get("unknown_probability", 1.)
-    if not math.isfinite(probability) or not 0 <= probability <= 1:
-        raise ValueError("height_scan_noise.unknown_probability must be within [0,1]")
+    for key in ("unknown_probability", "rear_unknown_probability"):
+        probability = noise.get(key, 1. if key == "unknown_probability" else 0.)
+        if not math.isfinite(probability) or not 0 <= probability <= 1:
+            raise ValueError(f"height_scan_noise.{key} must be within [0,1]")
     config = SimpleNamespace(**values)
     from .grad_optimization import GradientOptimizationConfig
     gradient_config = GradientOptimizationConfig(**config.grad_optimization)
