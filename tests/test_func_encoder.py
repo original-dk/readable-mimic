@@ -184,3 +184,14 @@ def test_cross_attention_cnn_func_encoder_handles_holes_and_compiles():
     compiled_out = compiled(history[0], goal[0], masked[0])
     grad = torch.autograd.grad(compiled_out.square().sum(), scan)[0]
     assert torch.isfinite(compiled_out).all() and torch.isfinite(grad).all()
+
+    encoder.requires_grad_(False)
+    scan2 = scan.detach().clone().requires_grad_()
+    masked2 = torch.where(torch.arange(187) < 80, -4.0, scan2)
+    def checkpointed(h, g, s):
+        return torch.utils.checkpoint.checkpoint(encoder, h, g, s, use_reentrant=False)
+    compiled_ckpt = torch.compile(checkpointed, backend="aot_eager", fullgraph=True)
+    ckpt_out = compiled_ckpt(history[0], goal[0], masked2[0])
+    ckpt_grad = torch.autograd.grad(ckpt_out.square().sum(), scan2)[0]
+    torch.testing.assert_close(ckpt_out, compiled_out)
+    torch.testing.assert_close(ckpt_grad, grad)
