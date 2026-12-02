@@ -135,14 +135,7 @@ class TrainingUpdates:
     def policy_action(self, history, inputs):
         if self.func_encoder is None:
             return self.actor(history, inputs)
-        if torch.is_grad_enabled() and not self.func_encoder.network[0].weight.requires_grad:
-            latent = torch.utils.checkpoint.checkpoint(
-                self.func_encoder, history, inputs[..., :3], inputs[..., 3:],
-                use_reentrant=False, preserve_rng_state=False,
-            )
-        else:
-            latent = self.func_encoder(history, inputs[..., :3], inputs[..., 3:])
-        return self.actor.decode(history, latent)
+        return self.actor.decode(history, self.func_encoder(history, inputs[..., :3], inputs[..., 3:]))
 
     def policy_gradient_loss(self, history, inputs, action_gradient):
         return -(self.policy_action(history, inputs) * action_gradient).sum()

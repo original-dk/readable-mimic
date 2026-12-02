@@ -70,7 +70,7 @@ class FuncEncoder(nn.Module):
         history_length,
         latent_dim=32,
         hidden_dims=(256, 128),
-        embed_dim=128,
+        embed_dim=64,
         num_heads=4,
         num_queries=4,
     ):
@@ -80,16 +80,15 @@ class FuncEncoder(nn.Module):
         self.embed_dim, self.num_heads, self.num_queries = embed_dim, num_heads, num_queries
         self.observation_normalizer = RunningNorm(observation_dim)
         rows, cols = HEIGHT_SCAN_SHAPE
-        x = (torch.arange(rows, dtype=torch.float32) - (rows - 1) / 2) * 0.1
-        y = (torch.arange(cols, dtype=torch.float32) - (cols - 1) / 2) * 0.1
+        x = (torch.arange(0, rows, 2, dtype=torch.float32) - (rows - 1) / 2) * 0.1
+        y = (torch.arange(0, cols, 2, dtype=torch.float32) - (cols - 1) / 2) * 0.1
         gx, gy = torch.meshgrid(x, y, indexing="ij")
+        self.num_tokens = len(x) * len(y)
         self.register_buffer("grid_xy", torch.stack((gx.flatten(), gy.flatten()), -1))
         self.terrain_cnn = nn.Sequential(
             nn.Conv2d(2, 32, 3, padding=1),
             nn.SiLU(),
-            nn.Conv2d(32, 64, 3, padding=1),
-            nn.SiLU(),
-            nn.Conv2d(64, embed_dim, 3, padding=1),
+            nn.Conv2d(32, embed_dim, 3, stride=2, padding=1),
             nn.SiLU(),
         )
         self.pos_encoder = nn.Linear(2, embed_dim)
@@ -118,7 +117,7 @@ class FuncEncoder(nn.Module):
 
         head_dim = self.embed_dim // self.num_heads
         q = self.q_proj(queries).view(n, self.num_queries, self.num_heads, head_dim).transpose(1, 2)
-        k, v = self.kv_proj(tokens).view(n, rows * cols, 2, self.num_heads, head_dim).unbind(2)
+        k, v = self.kv_proj(tokens).view(n, self.num_tokens, 2, self.num_heads, head_dim).unbind(2)
         k, v = k.transpose(1, 2), v.transpose(1, 2)
         attended = ((q @ k.transpose(-2, -1)) * (head_dim ** -0.5)).softmax(dim=-1) @ v
         attended = attended.transpose(1, 2).reshape(n, self.num_queries * self.embed_dim)
