@@ -4,7 +4,6 @@ import math
 
 import torch
 from torch import nn
-from torch.nn import functional as F
 
 from .common import RunningNorm, mlp
 from .rotations import yaw_mat
@@ -120,7 +119,8 @@ class FuncEncoder(nn.Module):
         head_dim = self.embed_dim // self.num_heads
         q = self.q_proj(queries).view(n, self.num_queries, self.num_heads, head_dim).transpose(1, 2)
         k, v = self.kv_proj(tokens).view(n, rows * cols, 2, self.num_heads, head_dim).unbind(2)
-        attended = F.scaled_dot_product_attention(q, k.transpose(1, 2), v.transpose(1, 2))
+        k, v = k.transpose(1, 2), v.transpose(1, 2)
+        attended = ((q @ k.transpose(-2, -1)) * (head_dim ** -0.5)).softmax(dim=-1) @ v
         attended = attended.transpose(1, 2).reshape(n, self.num_queries * self.embed_dim)
 
         latent = torch.tanh(self.network(torch.cat((state_feat, attended), -1)))

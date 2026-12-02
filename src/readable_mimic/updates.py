@@ -137,7 +137,8 @@ class TrainingUpdates:
             return self.actor(history, inputs)
         if torch.is_grad_enabled() and not self.func_encoder.network[0].weight.requires_grad:
             latent = torch.utils.checkpoint.checkpoint(
-                self.func_encoder, history, inputs[..., :3], inputs[..., 3:], use_reentrant=False,
+                self.func_encoder, history, inputs[..., :3], inputs[..., 3:],
+                use_reentrant=False, preserve_rng_state=False,
             )
         else:
             latent = self.func_encoder(history, inputs[..., :3], inputs[..., 3:])
