@@ -73,6 +73,7 @@ class Stage3Env:
         self.terrain_bias = torch.zeros(num_envs, 1, device=self.device)
         self.wp_index = torch.zeros(num_envs, dtype=torch.long, device=self.device)
         self.prev_dist = torch.zeros(num_envs, device=self.device)
+        self.best_dist = torch.zeros(num_envs, device=self.device)
         self.stall_steps = torch.zeros(num_envs, dtype=torch.long, device=self.device)
         self.episode_step = torch.zeros(num_envs, dtype=torch.long, device=self.device)
         self.last_action = torch.zeros(num_envs, self.num_joints, device=self.device)
@@ -117,7 +118,9 @@ class Stage3Env:
         self.simulation.reset(env_indices, (base_pos + origins, base_rot, lin_vel, ang_vel, joint_pos, joint_vel))
         self.wp_index[env_indices] = 0
         wp = self.atlas.waypoints[tiles, 0]
-        self.prev_dist[env_indices] = (wp[:, :2] - base_pos[:, :2]).norm(dim=-1)
+        init_dist = (wp[:, :2] - base_pos[:, :2]).norm(dim=-1)
+        self.prev_dist[env_indices] = init_dist
+        self.best_dist[env_indices] = init_dist
         self.stall_steps[env_indices] = 0
         self.episode_step[env_indices] = 0
         self.last_action[env_indices] = 0.0
@@ -172,32 +175,30 @@ class Stage3Env:
         wp = self._active_waypoint()
         curr_dist = (wp[:, :2] - base_pos[:, :2]).norm(dim=-1)
 
-        # Dense progress toward active waypoint (no unconditional alive bonus so standing still pays <= 0)
-        progress = ((self.prev_dist - curr_dist) / CONTROL_DT).clamp(-1.0, 2.0)
+        # Dense progress toward active waypoint (no free alive bonus for standing still)
+        progress = ((self.prev_dist - curr_dist) / CONTROL_DT).clamp(-1.0, 2.5)
         robot_yaw = torch.atan2(base_rot[:, 1, 0], base_rot[:, 0, 0])
         yaw_err = (wp[:, 2] - robot_yaw + math.pi).remainder(2 * math.pi) - math.pi
-        moving = (progress > 0.1).float()
-        heading_bonus = 0.25 * moving * torch.exp(-(yaw_err ** 2) / 0.5)
+        heading_bonus = 0.2 * torch.exp(-(yaw_err ** 2) / 0.5) * progress.clamp(0.0, 1.0)
 
         reached = curr_dist <= self.reach_radius
         max_wp = self.atlas.waypoint_counts[self.env_tiles] - 1
         can_advance = reached & (self.wp_index < max_wp)
-        self.wp_index = torch.where(can_advance, self.wp_index + 1, self.wp_index)
         finished = reached & (self.wp_index == max_wp)
-        wp_bonus = torch.where(can_advance, 5.0, torch.where(finished, 0.5, 0.0))
+        self.wp_index = torch.where(can_advance, self.wp_index + 1, self.wp_index)
+        wp_bonus = torch.where(can_advance | finished, 10.0, 0.0)
 
-        # Terminate if stalled in front of an obstacle for > 2 s before reaching the final waypoint
-        stalling = (~reached) & (progress < 0.05)
-        self.stall_steps = torch.where(stalling, self.stall_steps + 1, torch.zeros_like(self.stall_steps))
-        stalled = self.stall_steps >= 100
-
-        # Refresh prev_dist against the (possibly advanced) active waypoint
+        # Refresh prev_dist & track stall (hugging a box without advancing)
         new_wp = self._active_waypoint()
-        self.prev_dist = (new_wp[:, :2] - base_pos[:, :2]).norm(dim=-1)
+        new_dist = (new_wp[:, :2] - base_pos[:, :2]).norm(dim=-1)
+        self.prev_dist = new_dist
+        improved = (new_dist < self.best_dist - 0.05) | can_advance
+        self.best_dist = torch.where(can_advance, new_dist, torch.minimum(self.best_dist, new_dist))
+        self.stall_steps = torch.where(improved, torch.zeros_like(self.stall_steps), self.stall_steps + 1)
+        stalled = self.stall_steps >= 150
 
         tilt = 1.0 - base_rot[:, 2, 2]
-        climb_bonus = 0.5 * (base_pos[:, 2] - self.standing_height).clamp(min=0.0, max=1.0)
-        idle_penalty = torch.where(stalling, 0.1, 0.0)
+        excess_tilt = (tilt - 0.30).clamp_min(0.0)
         action_rate = (action - last_action).square().mean(dim=-1)
         limit_violation = ((self.soft_low - joint_pos).clamp_min(0.0) + (joint_pos - self.soft_high).clamp_min(0.0)).sum(-1)
 
@@ -205,25 +206,24 @@ class Stage3Env:
         outside = ((xy < self.atlas.low[self.env_tiles]) | (xy > self.atlas.high[self.env_tiles])).any(-1)
         fell = (tilt > self.tilt_threshold) | (base_pos[:, 2] < 0.25)
         termination = fell | outside | stalled
-        timeout = self.episode_step >= self.max_episode_steps
+        timeout = (self.episode_step >= self.max_episode_steps) | finished
         done = termination | timeout
 
         reward = (
             2.0 * progress
             + heading_bonus
             + wp_bonus
-            + climb_bonus
-            - idle_penalty
-            - 0.3 * tilt
+            - 0.05
+            - 1.0 * excess_tilt
             - 0.05 * action_rate
             - 2.0 * limit_violation
-            - torch.where(fell, 2.0, 0.0)
+            - 3.0 * fell.float()
+            - 2.0 * stalled.float()
         )
 
         metrics = {
             "reached": reached.float().mean(),
             "fell": fell.float().mean(),
-            "stalled": stalled.float().mean(),
             "max_z": base_pos[:, 2].max(),
         }
         completed = done.nonzero().flatten()
