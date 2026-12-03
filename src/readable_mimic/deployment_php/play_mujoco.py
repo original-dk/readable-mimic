@@ -118,6 +118,7 @@ def play(
     step_spacing=1.5,
     step_depth=1.2,
     step_width=2.0,
+    runup=2.0,
     waypoints=None,
     reach_radius=0.40,
     terrain_source="lidar",
@@ -139,7 +140,7 @@ def play(
         scene = load_terrain_json(terrain_json)
     elif step_heights is not None:
         heights = [float(v.strip()) for v in step_heights.split(",") if v.strip()]
-        scene = build_steps_course(heights, spacing=step_spacing, depth=step_depth, width=step_width)
+        scene = build_steps_course(heights, spacing=step_spacing, depth=step_depth, width=step_width, runup=runup)
     else:
         scene = preset_course(course)
     if waypoints is not None:
@@ -322,6 +323,7 @@ def main(argv=None):
     parser.add_argument("--step-spacing", type=float, default=1.5, help="Gap between custom steps in meters")
     parser.add_argument("--step-depth", type=float, default=1.2, help="Box length along x in meters")
     parser.add_argument("--step-width", type=float, default=2.0, help="Box width along y in meters")
+    parser.add_argument("--runup", type=float, default=2.0, help="Flat run-up distance before first custom step in meters")
     parser.add_argument("--waypoints", help="Override free waypoints as 'x1,y1,yaw1;x2,y2,yaw2' (yaw optional)")
     parser.add_argument("--reach-radius", type=float, default=0.40, help="Waypoint arrival radius in meters")
     parser.add_argument("--terrain-source", choices=("geometry", "lidar"), default="lidar")
@@ -340,6 +342,7 @@ def main(argv=None):
         step_spacing=args.step_spacing,
         step_depth=args.step_depth,
         step_width=args.step_width,
+        runup=args.runup,
         waypoints=args.waypoints,
         reach_radius=args.reach_radius,
         terrain_source=args.terrain_source,
