@@ -215,7 +215,11 @@ def play(
     fell = False
     fell_step = None
 
-    viewer = None if headless else mujoco.viewer.launch_passive(model, data)
+    viewer = None
+    if not headless:
+        from mujoco import viewer as mj_viewer
+
+        viewer = mj_viewer.launch_passive(model, data)
     try:
         for step_index in range(steps):
             if viewer is not None and not viewer.is_running():
