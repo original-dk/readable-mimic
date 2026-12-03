@@ -34,7 +34,8 @@
    - **全分辨率重型 CNN 算力过剩**：早期 3 层 128 通道全 `17×11` 卷积在 64 步 BPTT 中显存暴增且速度腰斩；改为 `Conv2d(2, 32, 3, padding=1)`（保留 `17×11` 10 cm 边缘）→ `Conv2d(32, 64, 3, stride=2, padding=1)`（`9×6 = 54` token）后，计算量降 14 倍，速度回到与 MLP 接近且不再需要 checkpoint 重算。
 2. **DS-CrossCNN 的核心设计**：
    - **保留完整本体直连主干**：`state_input (468)` 不再经过 64 维压缩，直接进入原版宽度的 `self.network (512 → 256 → 128 → 32)`；`query_encoder` 仅作为旁路生成 4 组地形查询向量，彻底消除本体信息瓶颈。
-   - **去掉 `token_norm` 并引入显式 3D 关注坐标 `attended_xyz`**：除了注意力加权特征 `weights @ V (256)`，额外计算 `mean_head(weights) @ xyz (12)`，将 4 个关注点的真实米制 `(x, y, z)` 直接拼入主干，保留精确的空间位置与绝对高度。
+   - **显式 3D 关注坐标 `attended_xyz`（不经归一化）**：除了注意力加权特征 `weights @ V (256)`，额外计算 `mean_head(weights) @ xyz (12)`，将 4 个关注点的真实米制 `(x, y, z)` 直接拼入主干，保留精确的空间位置与绝对高度。
+   - **QK-Norm + `attended_norm` 稳住 Step 2 高学习率训练**：Step 2 中 `actor_optimizer` 学习率为 `0.0004 × 4 = 0.0016`（Adam 负责 CNN 与注意力层）。若不对注意力分支做归一化，450–600 轮时特征幅值会放大并把后端 `tanh` 冲饱和导致退化；对 `Q`、`K` 加 `LayerNorm`（QK-Norm）并对 256 维注意力特征加 `attended_norm` 后，既完全保住了 Step 1 精度（`attended_xyz` 不归一化），又彻底消除了 Step 2 饱和塌陷（900 轮 `sim_r = 0.687`、`episode_return = 0.709` 稳步上升，已超过同阶段 MLP 的 1000 轮 `0.676 / 0.705`）。
 
 ---
 
@@ -46,9 +47,9 @@
 | --- | --- | :---: | :---: | :---: | :---: |
 | **MLP Baseline** | `history+goal+scan` 展平直连 `512→256→128→32` | `0.006314` | `0.009871` | `0.682 s` | 基线 |
 | **ACP-style CrossCNN** | 本体压进 64D 瓶颈 + `token_norm` + `256→128→32` | `0.007909` | `0.012732` | `0.695 s` | `+25.3%` / `+29.0%`（退步） |
-| **DS-CrossCNN（当前版）** | **本体直连 `512→256→128` + Cross-Attention 旁路 + 3D 坐标** | **`0.005523`** | **`0.008447`** | `0.696 s` | **`-12.5%` / `-14.4%`（最优）** |
+| **DS-CrossCNN（当前版）** | **本体直连 `512→256→128` + QK-Norm/`attended_norm` + 3D 坐标** | **`0.005522`** | **`0.008447`** | `0.694 s` | **`-12.5%` / `-14.4%`（最优）** |
 
-> DS-CrossCNN 单轮耗时与纯 MLP 基本持平（`0.696 s` vs `0.682 s`），但 `latent_mse` 与 `action_mse` 均显著优于 MLP Baseline 与 ACP-style CrossCNN。
+> DS-CrossCNN 单轮耗时与纯 MLP 基本持平（`0.694 s` vs `0.682 s`），Step 1 误差显著优于 MLP Baseline 与 ACP-style CrossCNN，且 Step 2 在 `1.62 it/s` 下稳定收敛无退化。
 
 ---
 
@@ -109,22 +110,23 @@ flowchart TD
     %% 本体直连主干（无压缩）
     ST -->|"直连不压缩 (B, 468)"| CAT["Concat (B, 736)"]
 
-    %% 旁路生成 Query
+    %% 旁路生成 Query（含 Q-Norm）
     ST --> QE["query_encoder (468 -> 256 -> 64) + query_embed"]
-    QE --> Q["q_proj -> Q (B, 4 heads, 4, 16)"]
+    QE --> Q["q_proj -> q_norm -> Q (B, 4 heads, 4, 16)"]
 
-    %% 地形 CNN 分支（无 token_norm，保留真实 3D 坐标）
+    %% 地形 CNN 分支（含 K-Norm，保留真实 3D 坐标）
     S["height_scan (B, 187)"] --> SM["safe_scan + valid_mask (B, 2, 17, 11)"]
     SM --> CNN["terrain_cnn (2 -> 32 -> 64, stride=2) + pos_encoder(grid_xy)"]
-    CNN --> KV["kv_proj -> K, V (B, 4 heads, 54, 16)"]
+    CNN --> K["kv_proj -> k_norm -> K (B, 4 heads, 54, 16)"]
+    CNN --> V["kv_proj -> V (B, 4 heads, 54, 16)"]
     SM --> XYZ["grid_xy + z_tokens -> xyz (B, 54, 3)"]
 
-    %% Cross-Attention + 显式 3D 关注坐标
+    %% Cross-Attention + attended_norm + 显式 3D 关注坐标
     Q --> W["weights = softmax(Q K^T / 4) (B, 4 heads, 4, 54)"]
-    KV --> W
-    W --> AF["attended = weights @ V (B, 256)"]
-    KV --> AF
-    W --> AX["attended_xyz = mean_head(weights) @ xyz (B, 12)"]
+    K --> W
+    W --> AF["attended_norm(weights @ V) (B, 256)"]
+    V --> AF
+    W --> AX["attended_xyz = mean_head(weights) @ xyz (B, 12, 无归一化)"]
     XYZ --> AX
 
     %% 汇总进原版宽度主干 MLP
